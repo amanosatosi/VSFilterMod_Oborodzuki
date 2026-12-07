@@ -3,6 +3,7 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -149,7 +150,8 @@ struct Workload {
 
 template <class Render>
 void measure(Render render, const Workload& workload, double setup_ms,
-    ProfileReset reset_profile = nullptr, ProfileRead read_profile = nullptr)
+    ProfileReset reset_profile = nullptr, ProfileRead read_profile = nullptr,
+    std::array<uint64_t, 3>* rgba_stages = nullptr)
 {
     std::vector<uint8_t> pixels(pitch * height);
     std::vector<double> timings;
@@ -158,14 +160,17 @@ void measure(Render render, const Workload& workload, double setup_ms,
     const bool regression = workload.name == L"regression";
     const bool iteration = std::getenv("OBORODZUKI_BENCH_ITERATION") != nullptr;
     const bool portable = std::getenv("OBORODZUKI_BENCH_PORTABLE") != nullptr;
-    const int count = regression ? 20 : real ? (iteration ? 60 : 240) : (iteration ? 120 : 600);
+    const char* contour_frames = std::getenv("OBORODZUKI_BENCH_CONTOUR_FRAMES");
+    const int count = contour_frames ? std::max(2, std::min(600, std::atoi(contour_frames))) :
+        regression ? 20 : real ? (iteration ? 60 : 240) : (iteration ? 120 : 600);
     auto time_at = [&workload, real, count, iteration](int i) {
         if (real)
             return workload.first_ms + int(int64_t(workload.stop_ms - workload.first_ms - 1) * i / (count - 1));
         if (workload.name == L"static") return 1500;
         if (workload.name == L"idle") return 0;
         if (workload.name == L"seek") return 1000 + (i * 1879 % 4000);
-        if (workload.name == L"contour-integer") return 1000 + (i % 80) * 50;
+        if (workload.name == L"contour-integer")
+            return 1000 + 50 * (count == 120 ? i % 80 : i * 79 / (count - 1));
         if (iteration && workload.name != L"regression") return 1000 + i * 3999 / (count - 1);
         return 1000 + i * 20 % 4000;
     };
@@ -183,6 +188,8 @@ void measure(Render render, const Workload& workload, double setup_ms,
         one_frame(time_at(real ? i * (count - 1) / (warmup - 1) : i));
     if (reset_profile)
         reset_profile();
+    if (rgba_stages)
+        rgba_stages->fill(0);
     uint64_t cpu = 0;
     timings.reserve(count);
     Clock::time_point progress;
@@ -199,6 +206,9 @@ void measure(Render render, const Workload& workload, double setup_ms,
     uint64_t ns[stages]{}, calls[stages]{};
     if (read_profile)
         read_profile(ns, calls);
+    if (rgba_stages)
+        for (size_t i = 0; i < rgba_stages->size(); ++i)
+            ns[static_cast<unsigned>(RenderStage::RgbaRender) + i] = (*rgba_stages)[i];
 
     // Hash a separate set of frames outside the timed loop.
     std::vector<uint8_t> background(pixels.size());
@@ -246,7 +256,7 @@ void measure(Render render, const Workload& workload, double setup_ms,
             std::printf("%s%.6f", i ? "," : "", timings[i]);
         std::printf("]");
     }
-    if (read_profile) {
+    if (read_profile || rgba_stages) {
         std::printf(",\"profile\":[");
         for (unsigned i = 0; i < stages; ++i)
             std::printf("%s{\"name\":\"%s\",\"ns\":%llu,\"calls\":%llu}", i ? "," : "",
@@ -269,7 +279,8 @@ void run_csri(HMODULE dll, const std::vector<char>& script, const Workload& work
     if (!instance || csri_request_fmt(instance, &format))
         throw std::runtime_error("CSRI initialization failed");
     auto reset = reinterpret_cast<ProfileReset>(GetProcAddress(dll, "csri_oborodzuki_profile_reset"));
-    auto read = reinterpret_cast<ProfileRead>(GetProcAddress(dll, "csri_oborodzuki_profile_read_v5"));
+    auto read = reinterpret_cast<ProfileRead>(GetProcAddress(dll, "csri_oborodzuki_profile_read_v6"));
+    if (!read) read = reinterpret_cast<ProfileRead>(GetProcAddress(dll, "csri_oborodzuki_profile_read_v5"));
     if (!read) read = reinterpret_cast<ProfileRead>(GetProcAddress(dll, "csri_oborodzuki_profile_read_v4"));
     if (!read) read = reinterpret_cast<ProfileRead>(GetProcAddress(dll, "csri_oborodzuki_profile_read_v3"));
     auto render = [&](int t, uint8_t* pixels) {
@@ -326,24 +337,37 @@ void run_mangetsu(HMODULE dll, std::vector<char>& script, const Workload& worklo
     ass_set_storage_size(renderer, width, height);
     ass_set_fonts(renderer, nullptr, "Arial", ASS_FONTPROVIDER_DIRECTWRITE, nullptr, 1);
 
+    auto reset = reinterpret_cast<ProfileReset>(GetProcAddress(dll, "ass_contour_profile_reset"));
+    auto read = reinterpret_cast<ProfileRead>(GetProcAddress(dll, "ass_contour_profile_read"));
+    std::array<uint64_t, 3> stages{};
+    const bool measure_stages = std::getenv("OBORODZUKI_BENCH_STAGE_TIMING") != nullptr;
+    const auto elapsed_ns = [](Clock::time_point start) {
+        return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+    };
     measure([&](int t, uint8_t* pixels) {
         if (rgba) {
+            const auto render_started = measure_stages ? Clock::now() : Clock::time_point{};
             auto images = ass_render_frame_rgba(renderer, track, t, nullptr);
+            if (measure_stages) stages[0] += elapsed_ns(render_started);
             if (images) {
+                const auto composite_started = measure_stages ? Clock::now() : Clock::time_point{};
 #ifdef LIBASSMOD_FEATURE_BLEND_BGRA
                 const int result = ass_composite_images_bgra(images, pixels, width, height, pitch);
 #else
                 blend_rgba(images, pixels);
                 const int result = 0;
 #endif
+                if (measure_stages) stages[1] += elapsed_ns(composite_started);
+                const auto release_started = measure_stages ? Clock::now() : Clock::time_point{};
                 ass_free_images_rgba(images);
+                if (measure_stages) stages[2] += elapsed_ns(release_started);
                 if (result)
                     throw std::runtime_error("Mangetsu RGBA compositing failed");
             }
         } else {
             blend_legacy(ass_render_frame(renderer, track, t, nullptr), pixels);
         }
-    }, workload, elapsed(start));
+    }, workload, elapsed(start), reset, read, measure_stages ? &stages : nullptr);
 
     ass_free_track(track);
     ass_renderer_done(renderer);

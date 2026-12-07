@@ -96,3 +96,27 @@ Mean, median, percentiles and FPS below average the two passes at each comparabl
 The four-worker focused means were 14.23 ms for furigana, 13.82 ms for columns, 108.71 ms for contours, and 14.37 ms for clip scaling. The contour workload stresses two animated rings on each of 16 overlapping events. Distance fields have to be rebuilt when those masks change. The measured 9.2 FPS and 87.7 MiB peak identify animated contour rendering as an optimization gap. Full focused statistics and all worker trials are in the parallel artifact. [Focused workload results](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47863510143)
 
 The separate full benchmark workflow also passed its sampled RGB comparisons against the exact master baseline. That run used `6e0deb88a35e33ff33489284c863919cb4a789f5`, which contains the same renderer source as the later fixture-correction commit. [Renderer benchmarks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47862351054)
+
+## Contour cache follow-up
+
+Renderer `fced403b023dd14f88ba73cc676698c0055f9455` shares boundary coverage and threshold crossings across rings. It caches signed distance fields on a compatible sampling grid and reuses a complete depth field for changes to paint, fade, clipping and whole-pixel placement when the geometry and sampling grid agree. Sharded, bounded caches belong to each renderer instance. Workers build entries once and share immutable results with the compositing bands. The key checks the full span geometry, both sampling phases, the padded origin and the required extent. A change in blur padding can require new distance samples while preserving the boundary trace. The padded origin stays exact because shifting it changes some legacy floating-point results. [Contour implementation](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/commit/fced403b023dd14f88ba73cc676698c0055f9455)
+
+Three alternating trials against exact pre-optimization Round 5 `5a77e19fba92bd012e65e1ad26e6ccf9449c24ed` returned these four-worker means. The same-runner stress baseline was 89.08 ms. The previous 108.71 ms figure came from a different run. [Full contour trials](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042640)
+
+| Workload | Baseline mean ms | Optimized mean ms |
+| --- | ---: | ---: |
+| Two animated rings on 16 events | 89.082 | 78.258 |
+| Animated paint | 26.278 | 13.199 |
+| Wipes | 26.116 | 13.044 |
+| Animated blur | 32.699 | 17.372 |
+| Integer movement | 3.872 | 3.751 |
+| Subpixel movement | 17.861 | 14.660 |
+| Outermost thickness | 24.269 | 13.373 |
+| Inner thickness | 24.437 | 15.255 |
+| Ten rings | 162.831 | 128.754 |
+| Mixed contour and numeric | 36.245 | 24.717 |
+| BS4 box rings | 34.047 | 12.796 |
+
+On the two-ring workload, four-worker P95 fell from 127.90 to 112.18 ms and peak working set rose from 87.2 to 116.5 MiB. The profile found 1,920 reused boundary traces out of 7,680 requests, with 3,840 final field builds and zero full-field hits. The ten-ring profile reused 18,947 of 38,400 traces. The paint-only profile hit all 3,840 final fields after warmup. The two transforms still consumed 123.07 aggregate CPU ms per frame in the instrumented four-worker stress test. That workload missed the 54.36 ms target. [Contour profiles](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042640/artifacts/16095290050)
+
+Both Windows builds passed. The optimized renderer matched the exact baseline pixels on the contour fixtures with cold and warm caches, forward and backward seeks, concurrent instances, and 1, 2, 4, 6, and 8 workers. The full KFX check again reported zero RGB mismatches. Four-worker KFX mean was 2.872 ms on the baseline and 2.935 ms on the candidate, with all measured four-worker frames below 16.67 ms. [Windows renderer](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042495) · [Full KFX and parallel checks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042535) · [General renderer benchmarks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042461)

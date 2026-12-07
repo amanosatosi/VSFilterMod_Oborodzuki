@@ -80,6 +80,11 @@ CSRIAPI void csri_oborodzuki_profile_read_v4(uint64_t* ns, uint64_t* calls)
 
 CSRIAPI void csri_oborodzuki_profile_read_v5(uint64_t* ns, uint64_t* calls)
 {
+    read_render_profile(ns, calls, static_cast<unsigned>(RenderStage::ContourCacheLookup));
+}
+
+CSRIAPI void csri_oborodzuki_profile_read_v6(uint64_t* ns, uint64_t* calls)
+{
     read_render_profile(ns, calls, static_cast<unsigned>(RenderStage::Count));
 }
 #endif

@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('candidate','baseline','original','mangetsu','harness','profile')]
     [string]$Component,
-    [Parameter(Mandatory)][string]$Revision
+    [Parameter(Mandatory)][string]$Revision,
+    [switch]$MangetsuProfile
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -74,7 +75,7 @@ if ($Component -ne 'harness' -and $actualRevision -ne $Revision) {
     configuration = $configuration
     options = $options
     vcpkg_revision = if ($Component -eq 'mangetsu') { git -C $vcpkg rev-parse HEAD } else { $null }
-    instrumented = $Component -eq 'profile'
+    instrumented = $Component -eq 'profile' -or $MangetsuProfile.IsPresent
     image = $env:ImageOS
     image_version = $env:ImageVersion
     compiler_tools = $env:VCToolsVersion
