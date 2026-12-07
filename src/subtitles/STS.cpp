@@ -4376,22 +4376,23 @@ bool MOD_JITTER::operator == (MOD_JITTER& mj)
 {
     return(seed == mj.seed
            && offset == mj.offset
-           && period == mj.period);
+           && period == mj.period
+           && enabled == mj.enabled
+           && hasSeed == mj.hasSeed);
 }
 
-CPoint MOD_JITTER::getOffset(REFERENCE_TIME rt)
+CPoint MOD_JITTER::getOffset(REFERENCE_TIME rt) const
 {
     if(!enabled) return CPoint(0, 0);
-    if(period == 0) period = 1;
-    int rseed = (seed + rt / period) * 100;
-
-    srand(rseed);
-    int xamp = (offset.left + offset.right);
-    int xoffset = (xamp != 0) ? ((rand() % xamp) - offset.left) : 0;
-
-    int yamp = (offset.bottom + offset.top);
-    int yoffset = (yamp != 0) ? ((rand() % yamp) - offset.top) : 0;
-
-    return CPoint((int)xoffset, (int)yoffset);
+    // Preserve the MSVC sequence without mutating the C runtime's PRNG state.
+    uint32_t state = (uint32_t(seed) + uint32_t(rt / (period ? period : 1))) * 100u;
+    const auto axis = [&](LONG before, LONG after) {
+        const int64_t span = int64_t(before) + after;
+        if (!span) return LONG(0);
+        state = state * 214013u + 2531011u;
+        return LONG(((state >> 16) & 0x7fffu) % span - before);
+    };
+    const LONG x = axis(offset.left, offset.right);
+    return CPoint(x, axis(offset.top, offset.bottom));
 }
 #endif

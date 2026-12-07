@@ -207,7 +207,7 @@ struct TextGeometryCache
     unsigned embeddedRevision = 0;
     size_t pathBytes = 0;
     bool saturated = false;
-    using ClipKey = std::tuple<CStringW, int, int, double, double, bool>;
+    using ClipKey = std::tuple<CStringW, int, int, double, double, bool, double, double, double>;
     std::map<ClipKey, std::shared_ptr<BYTE>> clipMasks;
     size_t clipBytes = 0;
 
@@ -929,9 +929,13 @@ bool CWord::CreateNativeOutline()
         previousX = roundedX;
         previousY = roundedY;
         auto mask = std::make_unique<Rasterizer>();
-        targets.push_back({roundedX, roundedY, mask.get()});
         std::shared_ptr<const KfxPaint::Sources> paint;
         const auto* face = m_style.mod_grad.paint.get();
+        const auto needsContour = [](const KfxPaint::Source& source) { return source && source->needsContour; };
+        const bool contour = layer && (needsContour(layer->waitingPaint) || needsContour(layer->paint[0]) || needsContour(layer->paint[1]));
+        const bool baseContour = (!layer || !layer->number) && face &&
+            (needsContour(face->parts[4]) || needsContour(face->parts[5]));
+        targets.push_back({roundedX, roundedY, mask.get(), contour || baseContour});
         if (layer && layer->number && (layer->paint[0] || layer->paint[1] || (face && face->dots)))
         {
             auto parts = std::make_shared<KfxPaint::Sources>();
@@ -1172,6 +1176,7 @@ CWord::CWord(CWord& word)
     m_wrapAfter = word.m_wrapAfter;
     m_verticalWord = word.m_verticalWord;
     m_isRubyReading = word.m_isRubyReading;
+    m_boxContourSplit = word.m_boxContourSplit;
     m_rubyGroup = word.m_rubyGroup;
     m_scrollGroup = word.m_scrollGroup;
     m_chatReceipt = word.m_chatReceipt;
@@ -1253,6 +1258,10 @@ void CWord::Paint(CPoint p, CPoint org)
 #ifdef _VSMOD
         const bool nativeOutline = HasNativeOutline();
         const bool plainOutline = activeTextGeometry && !nativeOutline && m_style.borderStyle == 0;
+        const auto* face = m_style.mod_grad.paint.get();
+        const auto usesContour = [face](int part) { return face && face->parts[part] && face->parts[part]->needsContour; };
+        UsePrimaryContour(!nativeOutline && m_style.borderStyle != 1 && (usesContour(4) || usesContour(5)));
+        if (m_boxContourSplit) PrepareBoxContour(m_boxContourSplit);
         if (plainOutline)
         {
             const bool border = m_style.outlineWidthX + m_style.outlineWidthY > 0;
@@ -2493,10 +2502,69 @@ void CClipper::ParseLuaTable(STSStyle& style, CPoint & pos, CPoint & org)
 }
 #endif
 
+namespace
+{
+double ClipCurveAxisCenter(const CAtlArray<BYTE>& types, const CAtlArray<CPoint>& points, LONG CPoint::*axis)
+{
+    double low = DBL_MAX, high = -DBL_MAX;
+    const auto include = [&](double value) {
+        low = (std::min)(low, value);
+        high = (std::max)(high, value);
+    };
+    const size_t count = points.GetCount();
+    for (size_t i = 0; i < count; ++i)
+    {
+        const BYTE type = types[i];
+        const bool spline = type == PT_BSPLINETO || type == PT_BSPLINEPATCHTO;
+        if (type == PT_LINETO && i > 0)
+        {
+            include(points[i - 1].*axis);
+            include(points[i].*axis);
+            continue;
+        }
+        if (!spline && type != PT_BEZIERTO) continue;
+        const size_t back = type == PT_BSPLINEPATCHTO ? 3 : 1;
+        if (i < back || count - (i - back) < 4) continue;
+        const size_t start = i - back;
+        double p[4];
+        for (size_t j = 0; j < 4; ++j) p[j] = points[start + j].*axis;
+        if (spline)
+        {
+            const double a = p[0], b = p[1], c = p[2], d = p[3];
+            p[0] = (a + 4 * b + c) / 6;
+            p[1] = (2 * b + c) / 3;
+            p[2] = (b + 2 * c) / 3;
+            p[3] = (b + 4 * c + d) / 6;
+        }
+        else i += 2;
+        include(p[0]);
+        include(p[3]);
+        const double a = p[3] - 3 * p[2] + 3 * p[1] - p[0];
+        const double b = 2 * (p[2] - 2 * p[1] + p[0]);
+        const double c = p[1] - p[0];
+        const auto extremum = [&](double t) {
+            if (t > 0 && t < 1) include(p[0] + t * (3 * c + t * (1.5 * b + t * a)));
+        };
+        if (a == 0)
+        {
+            if (b != 0) extremum(-c / b);
+        }
+        else if (b * b >= 4 * a * c)
+        {
+            const double q = -.5 * (b + std::copysign(std::sqrt(b * b - 4 * a * c), b));
+            extremum(q / a);
+            if (q != 0) extremum(c / q);
+        }
+        if (type == PT_BSPLINETO) i += 2;
+    }
+    return low <= high ? (low + high) * .5 : 0;
+}
+}
+
 #if defined (_VSMOD) && defined(_LUA)
-    CClipper::CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, CString LuaStyle, lua_State * L, std::wofstream * LuaLog, int entry)
+    CClipper::CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, CString LuaStyle, lua_State * L, std::wofstream * LuaLog, int entry, double geometryScale, double dx, double dy)
 #else
-    CClipper::CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse)
+    CClipper::CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, double geometryScale, double dx, double dy)
 #endif
     : CPolygon(STSStyle(), str, 0, 0, 0, scalex, scaley, 0)
 {
@@ -2512,7 +2580,7 @@ void CClipper::ParseLuaTable(STSStyle& style, CPoint & pos, CPoint & org)
 #if defined(_VSMOD) && defined(_LUA)
     cacheMask = cacheMask && LuaStyle.IsEmpty();
 #endif
-    const TextGeometryCache::ClipKey key(str, size.cx, size.cy, scalex, scaley, inverse);
+    const TextGeometryCache::ClipKey key(str, size.cx, size.cy, scalex, scaley, inverse, geometryScale, dx, dy);
     if (cacheMask)
     {
         const auto found = activeTextGeometry->clipMasks.find(key);
@@ -2593,6 +2661,28 @@ void CClipper::ParseLuaTable(STSStyle& style, CPoint & pos, CPoint & org)
     m_inverse = inverse;
 
     memset(m_pAlphaMask, 0, size.cx * size.cy);
+    if (geometryScale == 0)
+    {
+        if (inverse) memset(m_pAlphaMask, 0x40, maskBytes);
+        if (cacheMask) activeTextGeometry->SaveClip(key, m_maskStorage, maskBytes);
+        return;
+    }
+    if (geometryScale != 1)
+    {
+        const double x = ClipCurveAxisCenter(m_pathTypesOrg, m_pathPointsOrg, &CPoint::x);
+        const double y = ClipCurveAxisCenter(m_pathTypesOrg, m_pathPointsOrg, &CPoint::y);
+        const auto coordinate = [geometryScale](double value, double center, double shift) {
+            constexpr double limit = 1 << 25;
+            const double scaled = center + (value - center) * geometryScale + shift;
+            return LONG(std::lround((std::max)(-limit, (std::min)(scaled, limit))));
+        };
+        for (size_t i = 0; i < m_pathPointsOrg.GetCount(); ++i)
+        {
+            auto& point = m_pathPointsOrg[i];
+            point.x = coordinate(point.x, x, dx);
+            point.y = coordinate(point.y, y, dy);
+        }
+    }
 
 #if defined (_VSMOD) && defined(_LUA)
     Paint(pos, org, 6);
@@ -2619,7 +2709,11 @@ void CClipper::ParseLuaTable(STSStyle& style, CPoint & pos, CPoint & org)
     if(x + w > m_size.cx) w = m_size.cx - x;
     if(y + h > m_size.cy) h = m_size.cy - y;
 
-    if(w <= 0 || h <= 0) return;
+    if (w <= 0 || h <= 0)
+    {
+        if (geometryScale != 1 && inverse) memset(m_pAlphaMask, 0x40, maskBytes);
+        return;
+    }
 
     const BYTE* src = mpOverlayBuffer + 2 * (mOverlayWidth * yo + xo);
     BYTE* dst = m_pAlphaMask + m_size.cx * y + x;
@@ -3634,6 +3728,8 @@ public:
             std::reverse(points.begin() + start, points.end());
         types[start] = PT_MOVETO;
     }
+
+    void SetRingBoundary() { m_boxContourSplit = points.size(); }
 };
 }
 
@@ -3737,6 +3833,8 @@ void CSubtitle::AddBoxRegion(CWord& word, double left, double top, double right,
             auto ring = std::make_unique<EventBoxPath>(style, m_scalex, m_scaley, rect);
             ring->m_scrollGroup = word.m_scrollGroup;
             ring->AddContour(expand(outerX, outerY), radiusX + outerX, radiusY + outerY, false);
+            if ((layer.paint[0] && layer.paint[0]->needsContour) || (layer.paint[1] && layer.paint[1]->needsContour))
+                ring->SetRingBoundary();
             ring->AddContour(expand(x, y), radiusX + x, radiusY + y, true);
             auto& paint = ring->m_style;
             paint.mod_grad.clear();
@@ -4107,7 +4205,7 @@ void CSubtitle::PlaceHorizontalRuby()
     {
         auto& info = lines[row];
         auto& line = *info.words;
-        struct RubyPaint { std::vector<std::unique_ptr<CWord>>* words; InkBox bounds; double x, y; };
+        struct RubyPaint { std::vector<std::unique_ptr<CWord>>* words; InkBox bounds; double x, y; size_t side; };
         std::vector<RubyPaint> readings;
         InkBox lastSide[2];
         double pen = 0, shift = 0;
@@ -4146,11 +4244,18 @@ void CSubtitle::PlaceHorizontalRuby()
                 baseBand.Add(WordInk(*glyph.word, true), glyph.x, y);
             }
             const double em = word->m_style.fontSize * word->m_style.fontScaleY / 800;
-            const double gap = (std::max)(8., em * .04) + (!options.manual && options.autoGap ? em * .04 : 0);
-            const double manualX = options.manual ? options.offsetX * m_scalex * 8 : 0;
-            const double manualY = options.manual ? -options.offsetY * m_scaley * 8 : 0;
+            const bool manual = options.UsesManualPosition();
+            const double xScale = m_scalex * word->m_style.fontScaleX * .08;
+            const double yScale = m_scaley * word->m_style.fontScaleY * .08;
+            const bool legacy = manual && options.legacyPosition;
+            const double gap = (std::max)(8., em * .04) + ((!manual || legacy) && options.autoGap ? em * .04 : 0);
+            const double manualX = options.offsetX * (legacy ? m_scalex * 8 : xScale);
+            const double manualY = -options.offsetY * (legacy ? m_scaley * 8 : yScale);
+            const double marginAlong = options.marginX * xScale;
+            const double marginAway = options.marginY * yScale;
             const bool lower = options.outward && lines.size() == 2 ? row != 0 :
-                options.manual && manualY > (baseBand.bottom - baseBand.top) * .5;
+                legacy && manualY > (baseBand.bottom - baseBand.top) * .5;
+            bool normalBelow = lower;
             std::vector<RubyPaint> pending;
             double room = 0;
             for (size_t reading = 0; reading < group.annotations.size(); ++reading)
@@ -4182,22 +4287,26 @@ void CSubtitle::PlaceHorizontalRuby()
                 auto band = measure(true);
                 if (!band.valid) continue;
                 const size_t side = lower ^ (reading != 0);
-                const double x = pen + shift + (baseInk.left + baseInk.right - ink.left - ink.right) / 2 + manualX;
+                const double x = pen + shift + (baseInk.left + baseInk.right - ink.left - ink.right) / 2 +
+                    (manual ? manualX : marginAlong);
                 const double attach = side ? baseBand.bottom + gap - band.top : baseBand.top - gap - band.bottom;
-                const double y = side ? (std::max)(attach, attach + manualY) : (std::min)(attach, attach + manualY);
+                double y = attach + (side ? marginAway : -marginAway);
+                if (legacy) y = attach + (side ? (std::max)(0., manualY) : (std::min)(0., manualY));
+                else if (manual) y = attach + (reading && normalBelow == bool(side) ? -manualY : manualY);
                 band.Move(x, y);
-                if (lastSide[side].valid)
-                    room = (std::max)(room, lastSide[side].right + (std::max)(8., em * .04) - band.left);
-                pending.push_back({&glyphs, band, x, y});
-                lastSide[side] = band;
+                const size_t resolvedSide = manual && !legacy ?
+                    size_t(band.top + band.bottom > baseBand.top + baseBand.bottom) : side;
+                if (!reading) normalBelow = resolvedSide != 0;
+                if (lastSide[resolvedSide].valid)
+                    room = (std::max)(room, lastSide[resolvedSide].right + (std::max)(8., em * .04) - band.left);
+                pending.push_back({&glyphs, band, x, y, resolvedSide});
             }
             shift += room;
             for (auto& reading : pending)
             {
                 reading.x += room;
                 reading.bounds.Move(room, 0);
-                const size_t side = reading.bounds.bottom > baseBand.bottom;
-                lastSide[side] = reading.bounds;
+                lastSide[reading.side] = reading.bounds;
                 info.occupied.push_back(reading.bounds);
                 readings.push_back(reading);
             }
@@ -4314,7 +4423,20 @@ void CSubtitle::PlaceHorizontalRuby()
     }
 }
 
-void CSubtitle::ArrangeColumns()
+bool CSubtitle::SameColumnWidths(const SemanticColumns::GroupWidths* shared) const
+{
+    for (const auto& block : m_columnBlocks)
+    {
+        const unsigned group = block->group - 1;
+        const std::vector<double> empty;
+        const auto& before = m_appliedColumns ? (*m_appliedColumns)[group] : empty;
+        const auto& now = shared ? (*shared)[group] : empty;
+        if (before != now) return false;
+    }
+    return true;
+}
+
+void CSubtitle::ArrangeColumns(const SemanticColumns::GroupWidths* shared)
 {
     PROFILE_RENDER_STAGE(NativeLayout);
     struct Cell
@@ -4374,15 +4496,35 @@ void CSubtitle::ArrangeColumns()
             row.cells.push_back(cell);
         }
     }
+    m_measuredColumns = std::make_unique<SemanticColumns::GroupWidths>();
+    for (size_t i = 0; i < tables.size(); ++i)
+    {
+        auto& measured = (*m_measuredColumns)[m_columnBlocks[i]->group - 1];
+        const auto& widths = tables[i].widths;
+        if (measured.size() < widths.size()) measured.resize(widths.size());
+        for (size_t column = 0; column < widths.size(); ++column)
+            measured[column] = (std::max)(measured[column], widths[column]);
+    }
+    if (shared) m_appliedColumns = std::make_unique<SemanticColumns::GroupWidths>(*shared);
     for (size_t i = 0; i < tables.size(); ++i)
     {
         auto& table = tables[i];
-        const auto& columns = m_columnBlocks[i]->columns;
-        for (size_t column = 0; column < columns.size(); ++column)
+        const auto& block = *m_columnBlocks[i];
+        const auto& measured = (*m_measuredColumns)[block.group - 1];
+        table.widths = measured;
+        if (shared)
+        {
+            const auto& group = (*shared)[block.group - 1];
+            if (table.widths.size() < group.size()) table.widths.resize(group.size());
+            for (size_t column = 0; column < group.size(); ++column)
+                table.widths[column] = (std::max)(table.widths[column], group[column]);
+        }
+        for (size_t column = 0; column < table.widths.size(); ++column)
         {
             table.offsets.push_back(table.width);
             table.width += table.widths[column];
-            if (column + 1 < columns.size()) table.width += columns[column].spacing * m_scalex * 8;
+            if (column + 1 < table.widths.size())
+                table.width += (column < block.columns.size() ? block.columns[column].spacing : 1) * m_scalex * 8;
         }
     }
     const int oldWidth = m_textWidth;
@@ -4404,11 +4546,11 @@ void CSubtitle::ArrangeColumns()
             const double fraction = column.alignment == 1 ? 0. : column.alignment == 2 ? .5 : 1.;
             const double alignment = (table.widths[cell.column] - (cell.right - cell.left)) * fraction;
             move(cell.first, shift);
-            move(cell.last, table.left + table.offsets[cell.column] + alignment - cell.left);
+            move(cell.last, shift + table.left + table.offsets[cell.column] + alignment - cell.left);
             if (j + 1 == row.cells.size() || row.cells[j + 1].block != cell.block)
             {
-                room = (std::max)(room, table.left + table.width);
-                shift = table.left + table.width - cell.end;
+                room = (std::max)(room, shift + table.left + table.width);
+                shift += table.left + table.width - cell.end;
             }
         }
         move(row.words.size(), shift);
@@ -4573,9 +4715,15 @@ bool CSubtitle::MakeVerticalLines(int maxHeight, CSize& bounds)
                 reserve |= options.placement == 1;
                 plan.strict |= options.placement == 1 || options.placement == 2;
                 const double em = baseWord->m_style.fontSize * baseWord->m_style.fontScaleX / 800;
-                const double gap = (std::max)(8., em * .04) + (!options.manual && options.autoGap ? em * .04 : 0);
-                const double offsetX = options.manual ? options.offsetX * m_scalex * 8 : 0;
-                const double offsetY = options.manual ? -options.offsetY * m_scaley * 8 : 0;
+                const bool manual = options.UsesManualPosition();
+                const bool legacy = manual && options.legacyPosition;
+                const double xScale = m_scalex * baseWord->m_style.fontScaleX * .08;
+                const double yScale = m_scaley * baseWord->m_style.fontScaleY * .08;
+                const double gap = (std::max)(8., em * .04) + ((!manual || legacy) && options.autoGap ? em * .04 : 0);
+                const double offsetX = options.offsetX * (legacy ? m_scalex * 8 : xScale);
+                const double offsetY = -options.offsetY * (legacy ? m_scaley * 8 : yScale);
+                const double marginAlong = options.marginX * yScale;
+                const double marginAway = options.marginY * xScale;
                 for (size_t side = 0; side < group.annotations.size(); ++side)
                 {
                     const auto& reading = group.annotations[side];
@@ -4609,8 +4757,10 @@ bool CSubtitle::MakeVerticalLines(int maxHeight, CSize& bounds)
                     band.top *= fit;
                     band.bottom *= fit;
                     const double edgeX = side ? base.left - gap - band.right : base.right + gap - band.left;
-                    const double x = side ? edgeX + (std::min)(0., offsetX) : edgeX + (std::max)(0., offsetX);
-                    y = (base.top + base.bottom - band.top - band.bottom) / 2 + offsetY;
+                    double x = edgeX + (side ? -marginAway : marginAway);
+                    if (legacy) x = edgeX + (side ? (std::min)(0., offsetX) : (std::max)(0., offsetX));
+                    else if (manual) x = edgeX + offsetX;
+                    y = (base.top + base.bottom - band.top - band.bottom) / 2 + (manual ? offsetY : marginAlong);
                     if (lastRead[side].valid) y = (std::max)(y, lastRead[side].bottom + 8 - band.top);
                     for (size_t i = readingStart; i < plan.glyphs.size(); ++i)
                     {
@@ -5101,6 +5251,7 @@ struct OverrideTag {
     PatternTag pattern;
     bool fixedTransformInput = false;
     std::array<DWORD, 4> corners{};
+    bool validCorners = false;
 #ifdef _VSMOD
     double STSStyle::* geometryField = nullptr;
     double geometryTarget = 0;
@@ -6274,13 +6425,22 @@ bool ReadPaintValue(const CStringW& text, bool alpha, KfxPaint::Value& result)
     return true;
 }
 
+KfxPaint::ContourDirection ReadContourDirection(const CStringW& text)
+{
+    using Direction = KfxPaint::ContourDirection;
+    return text == L"iso" ? Direction::InsideOut : text == L"osi" ? Direction::OutsideIn : Direction::None;
+}
+
 template<class ReadNumber>
 bool ReadPaintField(const std::vector<CStringW>& args, bool alpha, KfxPaint::Paint& paint, size_t offset,
-    ReadNumber read)
+    ReadNumber read, bool border)
 {
     if (args.size() < offset + 3 || !(args.size() % 2) ||
-        args.size() > offset + 2 * KfxPaint::MaxStops - 1 || !read(args[offset], paint.angle))
+        args.size() > offset + 2 * KfxPaint::MaxStops - 1)
         return false;
+    if (border) paint.contour = ReadContourDirection(args[offset]);
+    paint.needsContour = paint.contour != KfxPaint::ContourDirection::None;
+    if (!paint.needsContour && !read(args[offset], paint.angle)) return false;
     paint.angle = std::fmod(paint.angle, 360.0);
     paint.kind = KfxPaint::Paint::Kind::Field;
     double position = 0;
@@ -6324,18 +6484,22 @@ void SetPaintPart(STSStyle& style, int part, KfxPaint::Source source)
 
 KfxPaint::Source ResolvePaintSource(CSubtitle& subtitle, KfxPaint::Source old, KfxPaint::Paint target,
     KfxPaint::Value solid, bool alpha, double progress, double width,
-    KfxPaint::SlideDirection direction, bool keepCorners = false, bool animate = false)
+    KfxPaint::SlideDirection direction, bool keepCorners = false, bool animate = false, bool border = false)
 {
     using namespace KfxPaint;
     if (progress <= 0)
         return old;
-    const Paint* endpoint = old && old->kind == Paint::Kind::Slide ? old->to.get() : old.get();
+    const Paint* endpoint = old && old->to ? old->to.get() : old.get();
     if (animate && endpoint && endpoint->kind == Paint::Kind::Field && target.kind == Paint::Kind::Field &&
         endpoint->positioned != target.positioned)
         return old;
     if (target.positioned) target.outside = solid;
+    if (target.kind != Paint::Kind::Solid) target.solid = solid;
+    if (!border && direction.contour != ContourDirection::None) direction = {};
+    const bool blend = width < 0 && endpoint && target.kind == Paint::Kind::Field &&
+        endpoint->contour != target.contour;
 
-    if (progress < 1 && width >= 0)
+    if (progress < 1 && (blend || (width >= 0 && (old || target.kind != Paint::Kind::Solid))))
     {
         if (!old)
         {
@@ -6345,9 +6509,13 @@ KfxPaint::Source ResolvePaintSource(CSubtitle& subtitle, KfxPaint::Source old, K
         }
         if (old->depth == MaxSlides) return old;
         Paint slide;
-        slide.kind = Paint::Kind::Slide;
-        slide.angle = target.kind == Paint::Kind::Field ? target.angle : old->angle;
+        slide.kind = blend ? Paint::Kind::Blend : Paint::Kind::Slide;
+        const auto& oriented = target.kind == Paint::Kind::Field ? target : *old;
+        slide.angle = oriented.angle;
+        slide.contour = oriented.contour;
+        if (!direction.IsSet()) direction.contour = oriented.contour;
         slide.slideDirection = direction;
+        slide.needsContour = old->needsContour || target.needsContour || direction.contour != ContourDirection::None;
         slide.width = width;
         slide.progress = progress;
         slide.positioned = target.positioned || old->positioned;
@@ -6361,7 +6529,7 @@ KfxPaint::Source ResolvePaintSource(CSubtitle& subtitle, KfxPaint::Source old, K
     }
     else if (progress < 1)
     {
-        if (old && old->kind == Paint::Kind::Slide)
+        if (old && old->to)
             old = old->to;
         const Paint* field = old && old->kind == Paint::Kind::Field ? old.get() : nullptr;
         if (target.kind == Paint::Kind::Field)
@@ -6397,7 +6565,7 @@ void ApplyPaintPart(CSubtitle& subtitle, STSStyle& style, int part, KfxPaint::Pa
     if (!old && progress < 1 && width >= 0 && (style.mod_grad.legacyParts & (1u << part)))
         old = std::make_shared<const Paint>(PaintCorners(style, channel, alpha));
     SetPaintPart(style, part, ResolvePaintSource(subtitle, std::move(old), std::move(target),
-        solid, alpha, progress, width, direction, false, animate));
+        solid, alpha, progress, width, direction, false, animate, channel == 2));
 }
 
 KfxPaint::OutlineLayer& EditOutlineLayer(KfxPaint::OutlineStyle& state, unsigned number)
@@ -6479,9 +6647,20 @@ static std::shared_ptr<const OverrideTags> TokenizeOverrideTags(const CStringW& 
         }
         const bool numberedCorner = cmd.GetLength() == 3 && cmd[0] >= L'1' && cmd[0] <= L'4' &&
             cmd[1] == L'v' && (cmd[2] == L'a' || cmd[2] == L'c');
-        if ((numberedCorner || cmd == L"va" || cmd == L"vc") && tag.parameters.size() >= 4)
+        if ((numberedCorner || cmd == L"va" || cmd == L"vc") && tag.parameters.size() == 4)
+        {
+            tag.validCorners = true;
             for (int i = 0; i < 4; ++i)
-                tag.corners[i] = wcstol(CStringW(tag.parameters[i]).Trim(L"&H"), nullptr, 16);
+            {
+                KfxPaint::Value value;
+                if (!ReadPaintValue(tag.parameters[i], cmd[cmd.GetLength() - 1] == L'a', value))
+                {
+                    tag.validCorners = false;
+                    break;
+                }
+                tag.corners[i] = cmd[cmd.GetLength() - 1] == L'a' ? value : revcolor(value);
+            }
+        }
         tag.fixedTransformInput = !tag.extendedArguments && !tag.extendedScalar &&
             (numberedCorner || cmd == L"an" || cmd == L"frx" || cmd == L"fry" ||
              cmd == L"frz" || cmd == L"fr" || cmd == L"fscx" || cmd == L"fscy" ||
@@ -6561,7 +6740,8 @@ static std::shared_ptr<const OverrideTags> TokenizeOverrideTags(const CStringW& 
             PaintTag paint{};
             OutlineTag outline;
             if (ReadPaintTag(cmd, paint) || ReadOutlineTag(cmd, outline) || EventBoxTag(cmd) ||
-                cmd == L"fad" || cmd == L"distort" || cmd == L"mpersp" || cmd == L"scroll")
+                cmd == L"fad" || cmd == L"distort" || cmd == L"mpersp" || cmd == L"scroll" ||
+                cmd == L"furim" || cmd == L"furipos" || cmd == L"jitter")
             {
                 auto fields = PaintArguments(param);
                 if (cmd == L"fad" && fields.size() != 4)
@@ -6636,10 +6816,12 @@ static std::shared_ptr<const OverrideTags> TokenizeOverrideTags(const CStringW& 
         else if(!cmd.Find(L"1a") || !cmd.Find(L"2a") || !cmd.Find(L"3a") || !cmd.Find(L"4a"))
             params.push_back(cmd.Mid(2).Trim(L"&H")), cmd = cmd.Left(2);
 #ifdef _VSMOD // patch m010. png background
-        else if(!cmd.Find(L"1img") || !cmd.Find(L"2img") || !cmd.Find(L"3img") || !cmd.Find(L"4img"))
+        else if(cmd == L"img" || !cmd.Find(L"1img") || !cmd.Find(L"2img") || !cmd.Find(L"3img") || !cmd.Find(L"4img"))
             ;//params.push_back(cmd.Mid(4)), cmd = cmd.Left(4);
 #endif
 #ifdef _VSMOD // patch m004. gradient colors
+        else if (cmd == L"vc" || cmd == L"va")
+            cmd = L"1" + cmd;
         else if(!cmd.Find(L"1vc") || !cmd.Find(L"2vc") || !cmd.Find(L"3vc") || !cmd.Find(L"4vc"))
             ;//params.push_back(cmd.Mid(3)), cmd = cmd.Left(3);
         else if(!cmd.Find(L"1va") || !cmd.Find(L"2va") || !cmd.Find(L"3va") || !cmd.Find(L"4va"))
@@ -6668,6 +6850,8 @@ static std::shared_ptr<const OverrideTags> TokenizeOverrideTags(const CStringW& 
         {
             // Translation uses the arguments already read from the tuple.
         }
+        else if (!cmd.Find(L"clips"))
+            params.push_back(cmd.Mid(5)), cmd = cmd.Left(5);
 #endif
         else if(!cmd.Find(L"clip"))
             ;
@@ -6698,7 +6882,7 @@ static std::shared_ptr<const OverrideTags> TokenizeOverrideTags(const CStringW& 
         else if(!cmd.Find(L"fn"))
             params.push_back(cmd.Mid(2)), cmd = cmd.Left(2);
 #ifdef _VSMOD
-        else if (cmd == L"furipos")
+        else if (cmd == L"furim" || cmd == L"furipos")
             ;
         else if (!cmd.Find(L"furichangepos"))
             params.push_back(cmd.Mid(13)), cmd = cmd.Left(13);
@@ -7050,14 +7234,14 @@ bool MetadataTag(const OverrideTag& tag, bool actor)
     {
         PaintTag paint{};
         ReadPaintTag(cmd, paint);
-        return !actor || (!paint.positioned && !paint.slide);
+        return !actor || !paint.slide;
     }
     if (tag.extension == ExtensionTag::Outline)
     {
         OutlineTag outline;
         ReadOutlineTag(cmd, outline);
         using P = OutlineProperty;
-        return !actor || (!outline.box && outline.property != P::Positioned &&
+        return !actor || (!outline.box &&
             outline.property != P::Blur && outline.property != P::EdgeBlur &&
             outline.property != P::Slide && outline.property != P::AlphaSlide &&
             outline.property != P::Waiting && outline.property != P::WaitingCorners &&
@@ -7289,8 +7473,8 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
         result = value.value;
         return true;
     };
-    const auto readField = [&](const std::vector<CStringW>& args, bool inverse, bool positioned, KfxPaint::Paint& field) {
-        if (!ReadPaintField(args, inverse, field, positioned ? 4 : 0, readNumber))
+    const auto readField = [&](const std::vector<CStringW>& args, bool inverse, bool positioned, KfxPaint::Paint& field, bool border = false) {
+        if (!ReadPaintField(args, inverse, field, positioned ? 4 : 0, readNumber, border))
             return false;
         if (positioned)
         {
@@ -7325,7 +7509,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
             solid.solid = alpha;
             const int part = KfxPaint::NativeSlideStart + int(layer.number - 1) * 2 + 1;
             layer.paint[1] = ResolvePaintSource(*sub, layer.paint[1], std::move(solid), from,
-                true, progress, fAnimate && slides() && layer.paint[1] ? slides()->Width(part) : -1, slideDirection(), true);
+                true, progress, fAnimate && slides() && layer.paint[1] ? slides()->Width(part) : -1, slideDirection(), true, fAnimate, true);
             layer.inverseAlpha = KfxPaint::Mix(from, alpha, progress, true, false);
         }
         style.nativeOutline = std::move(state);
@@ -7529,18 +7713,22 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
             if (fAnimate || sub->m_vertical) continue;
             if (cmd == L"col")
             {
-                if (p == L"1" && !sub->m_columns && sub->m_columnBlocks.size() < 64)
-                {
-                    auto block = std::make_unique<SemanticColumns::Block>(style, unsigned(sub->m_columnBlocks.size() + 1));
-                    sub->m_columns = block.get();
-                    sub->m_columnBlocks.push_back(std::move(block));
-                    sub->m_curve.reset();
-                }
-                else if (p == L"0" && sub->m_columns)
+                const wchar_t* digit = p;
+                int group = ReadDecimalDigit(digit);
+                if (group == 1 && *digit && ReadDecimalDigit(digit) == 0) group = 10;
+                if (group < 0 || unsigned(group) > SemanticColumns::GroupCount || *digit) continue;
+                if (sub->m_columns && sub->m_columns->group != unsigned(group))
                 {
                     sub->m_columns->EndCell();
                     SemanticColumns::CopyFields(style, sub->m_columns->base, SemanticColumns::All);
                     sub->m_columns = nullptr;
+                }
+                if (group && !sub->m_columns && sub->m_columnBlocks.size() < 64)
+                {
+                    auto block = std::make_unique<SemanticColumns::Block>(style, unsigned(sub->m_columnBlocks.size() + 1), unsigned(group));
+                    sub->m_columns = block.get();
+                    sub->m_columnBlocks.push_back(std::move(block));
+                    sub->m_curve.reset();
                 }
             }
             else if (sub->m_columns)
@@ -7580,22 +7768,45 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
         {
             auto& ruby = sub->m_rubyOptions;
             const auto defaults = !compiled && sub->m_inherited ? sub->m_inherited->ruby : Furigana::Options{};
-            if (cmd == L"furipos")
+            if (cmd == L"furim")
             {
+                if (!tag.parenthesized) continue;
+                const double progress = CalcAnimation(1, 0, fAnimate);
+                if (!(progress > 0)) continue;
+                AssNumeric::Operand x, y;
+                if (params.empty())
+                {
+                    ruby.marginX = CalcAnimation(defaults.marginX, ruby.marginX, fAnimate);
+                    ruby.marginY = CalcAnimation(defaults.marginY, ruby.marginY, fAnimate);
+                    if (progress >= 1) ruby.marginSet = defaults.marginSet;
+                }
+                else if (params.size() == 2 && readOperand(params[0], false, false, x) &&
+                    readOperand(params[1], false, false, y))
+                {
+                    ruby.marginX = CalcAnimation(x.Resolve(ruby.marginX), ruby.marginX, fAnimate);
+                    ruby.marginY = CalcAnimation(y.Resolve(ruby.marginY), ruby.marginY, fAnimate);
+                    ruby.marginSet = true;
+                }
+            }
+            else if (cmd == L"furipos")
+            {
+                if (!tag.parenthesized || !(CalcAnimation(1, 0, fAnimate) > 0)) continue;
                 AssNumeric::Operand x, y;
                 if (params.size() == 2 && readOperand(params[0], false, false, x) &&
                     readOperand(params[1], false, false, y))
                 {
                     ruby.manual = true;
+                    ruby.legacyPosition = compiled != nullptr;
                     const auto bounded = [](double value) { return (std::max)(-10000., (std::min)(10000., value)); };
                     ruby.offsetX = CalcAnimation(bounded(x.Resolve(ruby.offsetX)), ruby.offsetX, fAnimate);
                     ruby.offsetY = CalcAnimation(bounded(y.Resolve(ruby.offsetY)), ruby.offsetY, fAnimate);
                 }
-                else if (p.IsEmpty())
+                else if (params.empty())
                 {
                     ruby.offsetX = defaults.offsetX;
                     ruby.offsetY = defaults.offsetY;
                     ruby.manual = defaults.manual;
+                    ruby.legacyPosition = defaults.legacyPosition;
                 }
             }
             else if (cmd == L"furis" || cmd == L"furisx" || cmd == L"furisy" || cmd == L"furifsp")
@@ -7922,7 +8133,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                 Paint target;
                 const bool reset = params.empty() && (positioned ? tag.parenthesized && !fAnimate :
                     argument.IsEmpty() || argument == L"0");
-                if (!reset && gradient && !readField(params, inverse, positioned, target))
+                if (!reset && gradient && !readField(params, inverse, positioned, target, true))
                     continue;
                 if (!reset && corners)
                 {
@@ -7944,7 +8155,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     auto& layer = EditOutlineLayer(*state, 0);
                     const Value solid = layer.waitingColor >= 0 ? Value(layer.waitingColor) : revcolor(style.colors[2]);
                     layer.waitingPaint = reset ? Source{} : ResolvePaintSource(*sub,
-                        layer.waitingPaint, std::move(target), solid, false, progress, width, slideDirection(), true, fAnimate);
+                        layer.waitingPaint, std::move(target), solid, false, progress, width, slideDirection(), true, fAnimate, true);
                     ringState = std::move(state);
                 }
                 else if (base)
@@ -7955,7 +8166,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     if (!old && width >= 0 && (style.mod_grad.legacyParts & (1u << part)))
                         old = std::make_shared<const Paint>(PaintCorners(style, 2, inverse));
                     SetPaintPart(style, part, reset ? Source{} : ResolvePaintSource(*sub,
-                        std::move(old), std::move(target), solid, inverse, progress, width, slideDirection(), true, fAnimate));
+                        std::move(old), std::move(target), solid, inverse, progress, width, slideDirection(), true, fAnimate, true));
                     style.mod_grad.legacyParts &= ~(1u << part);
                 }
                 else
@@ -7969,7 +8180,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     const Value solid = fallback >= 0 ? Value(fallback) :
                         inverse ? style.alpha[channel] : revcolor(style.colors[channel]);
                     layer.paint[component] = reset ? Source{} : ResolvePaintSource(*sub,
-                        layer.paint[component], std::move(target), solid, inverse, progress, width, slideDirection(), true, fAnimate);
+                        layer.paint[component], std::move(target), solid, inverse, progress, width, slideDirection(), true, fAnimate, true);
                     ringState = std::move(state);
                 }
                 continue;
@@ -8004,7 +8215,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                         target.solid = value;
                         const double waitingWidth = fAnimate && slides() ? slides()->Width(WaitingSlidePart) : -1;
                         layer.waitingPaint = reset ? Source{} : ResolvePaintSource(*sub, layer.waitingPaint,
-                            std::move(target), from, false, progress, layer.waitingPaint ? waitingWidth : -1, slideDirection(), true);
+                            std::move(target), from, false, progress, layer.waitingPaint ? waitingWidth : -1, slideDirection(), true, fAnimate, true);
                     }
                     else
                     {
@@ -8012,7 +8223,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                         target.solid = value;
                         auto& source = layer.paint[int(inverse)];
                         source = reset ? Source{} : ResolvePaintSource(*sub, source, std::move(target),
-                            from, inverse, progress, source ? width : -1, slideDirection(), true);
+                            from, inverse, progress, source ? width : -1, slideDirection(), true, fAnimate, true);
                     }
                     dest = reset ? -1 : int(Mix(from, value, progress, inverse, false));
                     ringState = std::move(state);
@@ -8080,6 +8291,12 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
             }
             else
             {
+                const auto contour = ReadContourDirection(argument);
+                if (contour != KfxPaint::ContourDirection::None)
+                {
+                    editSlides().direction = {-1, contour};
+                    continue;
+                }
                 double angle;
                 if (!ReadPaintNumber(argument, angle)) continue;
                 angle = std::fmod(angle, 360.0);
@@ -8121,7 +8338,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                 auto& source = style.mod_grad.positionedOpacity;
                 if (params.empty())
                 {
-                    if (!fAnimate) source.reset();
+                    if (!fAnimate) source = org.mod_grad.positionedOpacity;
                     continue;
                 }
                 constexpr unsigned maxScopes = 32;
@@ -8162,13 +8379,13 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     style.mod_grad.paint->parts[paint.part]->positioned)))
                 {
                     style.mod_grad.legacyParts &= ~(1u << paint.part);
-                    SetPaintPart(style, paint.part, {});
+                    SetPaintPart(style, paint.part, org.mod_grad.paint ? org.mod_grad.paint->parts[paint.part] : KfxPaint::Source{});
                 }
             }
             else if (paint.argument.IsEmpty())
             {
                 KfxPaint::Paint field;
-                if (readField(params, (paint.part & 1) != 0, paint.positioned, field))
+                if (readField(params, (paint.part & 1) != 0, paint.positioned, field, paint.part / 2 == 2))
                 {
                     if (!(paint.part & 1)) stopCycle(unsigned(paint.part / 2));
                     const auto progress = paintProgress();
@@ -8188,6 +8405,28 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
         // Feed ordinary paint tags into a transform only when extended paint
         // or an explicit slide setting already participates in that channel.
         const bool numbered = cmd.GetLength() >= 2 && cmd[0] >= L'1' && cmd[0] <= L'4';
+        if (numbered && cmd.GetLength() == 3 && cmd[1] == L'v' && (cmd[2] == L'a' || cmd[2] == L'c'))
+        {
+            const int part = (cmd[0] - L'1') * 2 + int(cmd[2] == L'a');
+            if (params.empty() && !fAnimate && !compiled)
+            {
+                if (org.mod_grad.paint && org.mod_grad.paint->parts[part])
+                    SetPaintPart(style, part, org.mod_grad.paint->parts[part]);
+                else if (style.mod_grad.paint && style.mod_grad.paint->parts[part])
+                    SetPaintPart(style, part, {});
+                const unsigned bit = 1u << part;
+                style.mod_grad.legacyParts = (style.mod_grad.legacyParts & ~bit) | (org.mod_grad.legacyParts & bit);
+                if (org.mod_grad.legacyParts & bit)
+                {
+                    const int channel = part / 2;
+                    if (part & 1) std::copy_n(org.mod_grad.alpha[channel], 4, style.mod_grad.alpha[channel]);
+                    else std::copy_n(org.mod_grad.color[channel], 4, style.mod_grad.color[channel]);
+                    style.mod_grad.mode[channel] = 1;
+                }
+                continue;
+            }
+            if (!tag.validCorners) continue;
+        }
         if (style.mod_grad.paint || slides())
         {
             const bool scalarColor = cmd == L"c" || (numbered && cmd.GetLength() == 2 && cmd[1] == L'c');
@@ -8214,7 +8453,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     continue;
             }
             if (numbered && cmd.GetLength() == 3 && cmd[1] == L'v' &&
-                (cmd[2] == L'a' || cmd[2] == L'c') && params.size() >= 4)
+                (cmd[2] == L'a' || cmd[2] == L'c') && tag.validCorners)
             {
                 const bool inverseAlpha = cmd[2] == L'a';
                 const int part = (cmd[0] - L'1') * 2 + int(inverseAlpha);
@@ -8321,9 +8560,9 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
 #endif
         }
 #ifdef _VSMOD // patch m010. png background
-        else if(cmd == L"1img" || cmd == L"2img" || cmd == L"3img" || cmd == L"4img")
+        else if(cmd == L"img" || cmd == L"1img" || cmd == L"2img" || cmd == L"3img" || cmd == L"4img")
         {
-            int i = cmd[0] - '1';
+            const int i = cmd == L"img" ? 0 : cmd[0] - '1';
 
             if(params.size() >= 1)// file[,xoffset,yoffset[,angle]]
             {
@@ -8556,27 +8795,44 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                 sub->m_clipOffsetY = CalcAnimation(y.Resolve(sub->m_clipOffsetY, -1), sub->m_clipOffsetY, fAnimate);
             }
         }
+        else if (cmd == L"clips")
+        {
+            AssNumeric::Operand scale;
+            if (!tag.parenthesized && readOperand(p, false, false, scale))
+            {
+                const double target = scale.Resolve(sub->m_clipScale);
+                if (std::isfinite(target) && target >= 0)
+                    sub->m_clipScale = CalcAnimation(target, sub->m_clipScale, fAnimate);
+            }
+        }
 #endif
         else if(cmd == L"clip" || cmd == L"iclip")
         {
             bool invert = (cmd == L"iclip");
 
-            if(params.size() == 1 && !sub->m_pClipper)
+            if ((params.size() == 1 || params.size() == 2) && !sub->m_pClipper
+#ifdef _VSMOD
+                && !sub->m_vectorClip
+#endif
+                )
             {
-#if defined (_VSMOD) && defined(_LUA)
-                sub->m_pClipper = DNew CClipper(params[0], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex, sub->m_scaley, invert, style.LuaClipStyleHandler, L, LuaLog, m_entry);
-#else
-                sub->m_pClipper = DNew CClipper(params[0], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex, sub->m_scaley, invert);
+                const long level = params.size() == 2 ? std::wcstol(p, nullptr, 10) : 1;
+                const double divisor = std::ldexp(1., int((std::max)(1L, (std::min)(level, 31L))) - 1);
+#ifdef _VSMOD
+#ifdef _LUA
+                if (style.LuaClipStyleHandler.IsEmpty())
+#endif
+                {
+                    if (!sub->m_measuringLayout)
+                        sub->m_vectorClip = std::make_unique<CSubtitle::VectorClip>(CSubtitle::VectorClip{params.back(), divisor, invert});
+                    continue;
+                }
 #endif           
-            }
-            else if(params.size() == 2 && !sub->m_pClipper)
-            {
-                int scale = max(wcstol(p, NULL, 10), 1);
 #if defined (_VSMOD) && defined(_LUA)
-                sub->m_pClipper = DNew CClipper(params[1], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex / (1 << (scale - 1)), sub->m_scaley / (1 << (scale - 1)), invert, style.LuaClipStyleHandler, L, LuaLog, m_entry);
+                sub->m_pClipper = DNew CClipper(params.back(), CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex / divisor, sub->m_scaley / divisor, invert, style.LuaClipStyleHandler, L, LuaLog, m_entry);
 #else
-                sub->m_pClipper = DNew CClipper(params[1], CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex / (1 << (scale - 1)), sub->m_scaley / (1 << (scale - 1)), invert);
-#endif       
+                sub->m_pClipper = DNew CClipper(params.back(), CSize(m_size.cx >> 3, m_size.cy >> 3), sub->m_scalex / divisor, sub->m_scaley / divisor, invert);
+#endif
             }
             else if(params.size() == 4)
             {
@@ -8590,7 +8846,6 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     o.y = m_vidrect.top >> 3;
                 }
 #ifdef _VSMOD
-                sub->m_hasRectClip = true;
                 if (tag.extendedArguments)
                 {
                     const LONG previous[] = {sub->m_clip.left, sub->m_clip.top, sub->m_clip.right, sub->m_clip.bottom};
@@ -8612,11 +8867,13 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     }
                     if (valid)
                     {
+                        sub->m_hasRectClip = true;
                         sub->m_clipInverse = invert;
                         sub->m_clip.SetRect(int(resolved[0]), int(resolved[1]), int(resolved[2]), int(resolved[3]));
                     }
                     continue;
                 }
+                sub->m_hasRectClip = true;
 #endif
                 sub->m_clipInverse = invert;
                 r.SetRect(
@@ -8905,28 +9162,32 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                                 : org.fItalic;
         }
 #ifdef _VSMOD // patch m011. jitter
-        else if(cmd == L"jitter") // {\jitter(left,right,up,down,period,[seed])}
+        else if ((cmd == L"jitter0" && !tag.parenthesized) || (cmd == L"jitter" && tag.parenthesized))
         {
-            if((params.size() >= 4))
+            auto& jitter = style.mod_jitter;
+            if (cmd == L"jitter0" || params.empty())
+                jitter = MOD_JITTER();
+            else if (cmd == L"jitter" && params.size() >= 4 && paintProgress() > 0)
             {
-                int left = (int)abs(wcstol(params[0], NULL, 10)) * 8;
-                int right = (int)abs(wcstol(params[1], NULL, 10)) * 8;
-                int up = (int)abs(wcstol(params[2], NULL, 10)) * 8;
-                int down = (int)abs(wcstol(params[3], NULL, 10)) * 8;
-                style.mod_jitter.offset.top = CalcAnimation(up, style.mod_jitter.offset.top, fAnimate);
-                style.mod_jitter.offset.bottom = CalcAnimation(down, style.mod_jitter.offset.bottom, fAnimate);
-                style.mod_jitter.offset.left = CalcAnimation(left, style.mod_jitter.offset.left, fAnimate);
-                style.mod_jitter.offset.right = CalcAnimation(right, style.mod_jitter.offset.right, fAnimate);
-                style.mod_jitter.enabled = true;
-
-                if(params.size() >= 5)
+                const auto extent = [&](size_t i, LONG& current) {
+                    AssNumeric::Operand operand;
+                    if (!readOperand(params[i], true, false, operand)) return;
+                    const double target = std::abs(operand.Resolve(current / 8.) * 8);
+                    current = LONG(std::lround(CalcAnimation((std::min)(target, double(INT_MAX / 32)), current, fAnimate)));
+                };
+                extent(0, jitter.offset.left);
+                extent(1, jitter.offset.right);
+                extent(2, jitter.offset.top);
+                extent(3, jitter.offset.bottom);
+                jitter.enabled = true;
+                AssNumeric::Operand period;
+                if (params.size() >= 5 && readOperand(params[4], true, false, period))
+                    jitter.period = REFERENCE_TIME(CalcAnimation((std::min)(1.e15,
+                        std::abs(period.Resolve(jitter.period / 10000.) * 10000)), double(jitter.period), fAnimate));
+                if (params.size() >= 6 && (paintProgress() >= 1 || !jitter.hasSeed))
                 {
-                    int period = wcstol(params[4], NULL, 10) * 10000;
-                    style.mod_jitter.period = CalcAnimation(period, style.mod_jitter.period, fAnimate);
-                    if(params.size() >= 6)
-                    {
-                        style.mod_jitter.seed = wcstol(params[5], NULL, 10);
-                    }
+                    jitter.seed = std::wcstol(params[5], nullptr, 10);
+                    jitter.hasSeed = true;
                 }
             }
         }
@@ -9467,7 +9728,7 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
         else if(cmd == L"t") // \t([<t1>,<t2>,][<accel>,]<style modifiers>)
         {
 #ifdef _VSMOD
-            if (sub->m_measuringLayout) continue;
+            if (sub->m_measuringLayout && !sub->m_measuringColumns) continue;
 #endif
             p.Empty();
 
@@ -9774,13 +10035,15 @@ double CRenderedTextSubtitle::CalcAnimation(double dst, double src, bool fAnimat
     return(dst);
 }
 
-CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry, const OverrideTags* actorPatch, bool measuringLayout)
+CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry, const OverrideTags* actorPatch, bool measuringLayout,
+    bool measuringColumns, const SemanticColumns::GroupWidths* sharedColumns)
 {
     PROFILE_RENDER_STAGE(Subtitle);
     CSubtitle* previous = nullptr;
     if (!measuringLayout && m_subtitleCache.Lookup(entry, previous)
 #ifdef _VSMOD
         && (previous->m_inherited ? previous->m_inherited->actorPatch : nullptr) == actorPatch
+        && previous->SameColumnWidths(sharedColumns)
 #endif
         ) {
         if (!previous->m_fAnimated) return previous;
@@ -9808,6 +10071,7 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry, const OverrideTags* act
     CStringW str = GetStrW(entry, true);
 #ifdef _VSMOD
     sub->m_measuringLayout = measuringLayout;
+    sub->m_measuringColumns = measuringColumns;
     if (!measuringLayout && str.Find(L'$') >= 0 && NeedsLayoutVariables(str)
 #ifdef _LUA
         && !hasExternalLua
@@ -10273,7 +10537,25 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry, const OverrideTags* act
     }
 
     if (!measuringLayout)
+    {
+#ifdef _VSMOD
+        if (const auto& shape = sub->m_vectorClip)
+        {
+            const CSize size(m_size.cx >> 3, m_size.cy >> 3);
+            const double x = sub->m_scalex / shape->divisor, y = sub->m_scaley / shape->divisor;
+            sub->m_vectorOffsetBaked = sub->m_clipScale != 100;
+            const double dx = sub->m_vectorOffsetBaked ? sub->m_clipOffsetX * sub->m_scalex * 64 : 0;
+            const double dy = sub->m_vectorOffsetBaked ? sub->m_clipOffsetY * sub->m_scaley * 64 : 0;
+#ifdef _LUA
+            sub->m_pClipper = DNew CClipper(shape->drawing, size, x, y, shape->inverse, L"", L, LuaLog, m_entry, sub->m_clipScale / 100, dx, dy);
+#else
+            sub->m_pClipper = DNew CClipper(shape->drawing, size, x, y, shape->inverse, sub->m_clipScale / 100, dx, dy);
+#endif
+            sub->m_vectorClip.reset();
+        }
+#endif
         sub->CreateClippers(m_size);
+    }
 
 #ifdef _VSMOD
     const int borderStyle = sub->m_borderStyleOverride < 0 ? stss.borderStyle : sub->m_borderStyleOverride;
@@ -10295,7 +10577,7 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry, const OverrideTags* act
 #endif
     sub->MakeLines(m_size, marginRect);
 #ifdef _VSMOD
-    if (!sub->m_columnBlocks.empty()) sub->ArrangeColumns();
+    if (!sub->m_columnBlocks.empty()) sub->ArrangeColumns(sharedColumns);
     if (!sub->m_rubyGroups.empty() && !sub->m_verticalLaidOut)
         sub->PlaceHorizontalRuby();
     sub->MeasureScrollRows();
@@ -10742,6 +11024,50 @@ try
         compositions.clear();
     };
 
+    const SemanticColumns::GroupWidths* columnWidths = nullptr;
+#ifdef _VSMOD
+    std::unique_ptr<SemanticColumns::GroupWidths> sharedColumns;
+    if (subs.GetCount() > 1)
+    {
+        std::vector<const LSub*> candidates;
+        for (size_t i = 0; i < subs.GetCount(); ++i)
+            if (GetAt(subs[i].idx).str.Find(L"\\col") >= 0)
+                candidates.push_back(&subs[i]);
+        if (candidates.size() > 1)
+        {
+            sharedColumns = std::make_unique<SemanticColumns::GroupWidths>();
+            std::array<unsigned, SemanticColumns::GroupCount> participants{};
+            for (const auto* item : candidates)
+            {
+                CSubtitle* existing = nullptr;
+                std::unique_ptr<CSubtitle> measured;
+                if (!m_subtitleCache.Lookup(item->idx, existing) || existing->m_fAnimated ||
+                    (existing->m_inherited ? existing->m_inherited->actorPatch : nullptr) != item->actorPatch)
+                {
+                    const int start = TranslateStart(item->idx, fps);
+                    m_time = t - start;
+                    m_delay = TranslateEnd(item->idx, fps) - start;
+                    measured.reset(GetSubtitle(item->idx, item->actorPatch, true, true));
+                    existing = measured.get();
+                }
+                if (!existing || !existing->m_measuredColumns) continue;
+                for (unsigned group = 0; group < participants.size(); ++group)
+                {
+                    const auto& widths = (*existing->m_measuredColumns)[group];
+                    if (widths.empty()) continue;
+                    ++participants[group];
+                    auto& combined = (*sharedColumns)[group];
+                    if (combined.size() < widths.size()) combined.resize(widths.size());
+                    for (size_t i = 0; i < widths.size(); ++i)
+                        combined[i] = (std::max)(combined[i], widths[i]);
+                }
+            }
+            for (unsigned group = 0; group < participants.size(); ++group)
+                if (participants[group] < 2) (*sharedColumns)[group].clear();
+            columnWidths = sharedColumns.get();
+        }
+    }
+#endif
     for(ptrdiff_t i = 0, j = subs.GetCount(); i < j; i++)
     {
         int entry = subs[i].idx;
@@ -10759,7 +11085,7 @@ try
 #endif
         }
 
-        CSubtitle* s = GetSubtitle(entry, subs[i].actorPatch);
+        CSubtitle* s = GetSubtitle(entry, subs[i].actorPatch, false, false, columnWidths);
         if(!s) continue;
 #if defined(_VSMOD) && defined(_LUA)
         if (parallel && hasExternalLua)
@@ -10789,7 +11115,23 @@ try
 #ifdef _VSMOD // patch m006. moveable vector clip
         const CPoint clipOffset(int(s->m_clipOffsetX * s->m_scalex), int(s->m_clipOffsetY * s->m_scaley));
         if (s->m_hasRectClip)
-            clipRect.OffsetRect(clipOffset);
+        {
+            if (s->m_clipScale == 100)
+                clipRect.OffsetRect(clipOffset);
+            else
+            {
+                const auto edge = [&](LONG value, LONG opposite, double offset) {
+                    const double center = (double(value) + opposite) * .5;
+                    const double transformed = center + (value - center) * (s->m_clipScale / 100) + offset;
+                    constexpr double limit = INT_MAX / 4;
+                    return int(std::lround((std::max)(-limit, (std::min)(transformed, limit))));
+                };
+                const auto original = clipRect;
+                const double dx = s->m_clipOffsetX * s->m_scalex, dy = s->m_clipOffsetY * s->m_scaley;
+                clipRect.SetRect(edge(original.left, original.right, dx), edge(original.top, original.bottom, dy),
+                    edge(original.right, original.left, dx), edge(original.bottom, original.top, dy));
+            }
+        }
         MOD_MOVEVC mod_vc;
         mod_vc.spd = CSize(spd.w, spd.h);
         //mod_vc.alphamask = pAlphaMask;
@@ -11120,7 +11462,7 @@ try
         }
 
 #ifdef _VSMOD
-        if (s->m_pClipper && clipOffset != CPoint(0, 0))
+        if (s->m_pClipper && !s->m_vectorOffsetBaked && clipOffset != CPoint(0, 0))
         {
             mod_vc.enable = true;
             mod_vc.pos += clipOffset;

@@ -54,6 +54,10 @@ jobs:
         if: (inputs.gradient_direction || contains(github.event.head_commit.message, 'Gradient-Direction-CI')) && matrix.arch == 'x64'
         run: python .github/parallel/gradient-slide-direction.py dist/VSFilterModOborodzuki.dll
 
+      - name: Render Mangetsu parity fixtures through CSRI
+        if: matrix.arch == 'x64'
+        run: python .github/parallel/mangetsu-parity.py dist/VSFilterModOborodzuki.dll
+
       - name: Check outline, Gaussian and paint kernels with AddressSanitizer
         if: matrix.arch == 'x64'
         shell: cmd

@@ -48,6 +48,8 @@ for name in (*fixture_names, "kfx-sample"):
     reference = None
     for trial in range(3):
         for revision, workers in trial_order(settings, trial):
+            if name.startswith("parity-") and revision != "candidate":
+                continue
             label = f"{name}, {revision}, trial {trial + 1}, workers={workers}"
             print(f"Starting {label}", flush=True)
             os.environ["OBORODZUKI_WORKERS"] = str(workers)
@@ -70,20 +72,28 @@ for name in (*fixture_names, "kfx-sample"):
             raise RuntimeError("The Lua callbacks did not change the reference pixels")
         print("Stateful Lua style and pixel callbacks matched at all worker settings", flush=True)
 lines = [f"# Worker scaling on {cpu} logical processors", "",
-         "Three alternating-order trials per setting. All synthetic RGB hashes match the previous renderer.",
+         "Three alternating-order trials per setting. Shared-feature RGB hashes match the baseline. "
+         "Round 5 workloads measure candidate scaling and verify candidate hashes across worker counts.",
          "Worker counts above the processor count are used for correctness checks.",
-         "", "| Workload | Revision | Workers | Median ms | p95 ms | Speedup | Efficiency |",
-         "|---|---|---:|---:|---:|---:|---:|"]
+         "", "| Workload | Revision | Workers | Mean ms | Median ms | p95 ms | p99 ms | Worst ms | FPS | Peak MiB | Speedup | Efficiency |",
+         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
 for name in (*fixture_names, "kfx-sample"):
     for revision in dlls:
         workload_samples = [s for s in samples if s["workload"] == name and s["revision"] == revision]
-        one = statistics.median(s["median_ms"] for s in workload_samples if s["workers"] == 1)
+        if not workload_samples:
+            continue
+        one = statistics.median(s["avg_ms"] for s in workload_samples if s["workers"] == 1)
         for workers in comparable:
             selected = [s for s in workload_samples if s["workers"] == workers]
-            median = statistics.median(s["median_ms"] for s in selected)
-            p95 = statistics.median(s["p95_ms"] for s in selected)
-            speedup = one / median
-            lines.append(f"| {name} | {revision} | {workers} | {median:.4f} | {p95:.4f} | {speedup:.2f}× | {speedup / workers:.1%} |")
+            def metric(key):
+                return statistics.median(s[key] for s in selected)
+
+            mean = metric("avg_ms")
+            speedup = one / mean
+            lines.append(f"| {name} | {revision} | {workers} | {mean:.4f} | {metric('median_ms'):.4f} | "
+                         f"{metric('p95_ms'):.4f} | {metric('p99_ms'):.4f} | {metric('worst_ms'):.4f} | "
+                         f"{metric('fps'):.1f} | {metric('peak_working_set_bytes') / 2**20:.1f} | "
+                         f"{speedup:.2f}× | {speedup / workers:.1%} |")
 
 if os.environ.get("PARALLEL_FULL") == "true":
     import runpy

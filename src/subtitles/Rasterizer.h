@@ -92,6 +92,7 @@ struct OverlayDraw
     CRect paintBounds{0, 0, 0, 0};
     KfxPaint::Fade paintFade;
     KfxPaint::PaintBoundary boundary;
+    std::shared_ptr<const KfxPaint::ContourField> contour;
     double paintScaleX = 1, paintScaleY = 1;
     bool reversePaint = false;
     const OverlayDrawList* captureOwner = nullptr;
@@ -172,6 +173,15 @@ private:
     tSpanBuffer mWideOutline;
     int mWideBorder;
 #ifdef _VSMOD
+    struct ContourShapes
+    {
+        tSpanBuffer inner, outer;
+        int innerX = 0, innerY = 0, outerX = 0, outerY = 0;
+    };
+    std::unique_ptr<ContourShapes> m_contourShapes;
+    std::shared_ptr<const KfxPaint::ContourField> m_contourField;
+    bool m_primaryContour = false;
+    void RasterizeContour(int xsub, int ysub);
     struct ContourEdge { LONG x0, y0, x1, y1; unsigned contour; };
     std::unique_ptr<std::vector<ContourEdge>> m_geometricEdges;
     unsigned m_geometricContour = 0;
@@ -250,7 +260,10 @@ public:
     {
         int x, y;
         Rasterizer* mask;
+        bool contour;
     };
+    void UsePrimaryContour(bool active) { m_primaryContour = active; }
+    void PrepareBoxContour(size_t split);
     bool CreateOutlineRings(const std::vector<OutlineTarget>& layers, Rasterizer* shadow);
     bool CreateDecorationMask(const Rasterizer& decorated, const Rasterizer& glyphs);
 #endif

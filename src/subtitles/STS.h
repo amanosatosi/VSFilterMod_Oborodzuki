@@ -205,14 +205,14 @@ class MOD_JITTER
 public:
     CRect offset; // left,top,right,left
     int seed;
-    int period; // ms
-    bool enabled;
+    REFERENCE_TIME period; // 100 ns ticks
+    bool enabled, hasSeed = false;
 
     MOD_JITTER();
 
     bool operator == (MOD_JITTER& mj);
 
-    CPoint getOffset(REFERENCE_TIME rt);
+    CPoint getOffset(REFERENCE_TIME rt) const;
 };
 #endif
 

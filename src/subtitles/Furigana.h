@@ -8,8 +8,12 @@ struct Options
 {
     double scaleX = 50, scaleY = 50, spacing = 0;
     double offsetX = 0, offsetY = 0;
-    bool enabled = true, manual = false, autoGap = true, outward = false;
+    double marginX = 0, marginY = 0;
+    bool enabled = true, manual = false, marginSet = false, autoGap = true, outward = false;
+    bool legacyPosition = false;
     int placement = 0, style = 0;
+
+    bool UsesManualPosition() const { return manual && !marginSet; }
 };
 
 struct Fields

@@ -31,9 +31,7 @@
 #include "Furigana.h"
 #include "NativeScroll.h"
 #include "NativeChat.h"
-#ifdef _VSMOD
 #include "ColumnLayout.h"
-#endif
 #include "..\SubPic\ISubPic.h"
 
 class CMyFont : public CFont
@@ -135,6 +133,7 @@ public:
     void AddWarpedBounds(CPoint position, RenderGeometry::Point& min, RenderGeometry::Point& max) const;
     bool m_verticalWord = false;
     bool m_isRubyReading = false;
+    size_t m_boxContourSplit = 0;
     unsigned m_rubyGroup = 0;
     unsigned m_scrollGroup = 0;
     int m_chatReceipt = 0;
@@ -226,11 +225,11 @@ private:
 public:
 #if defined (_VSMOD) && defined(_LUA)
     CString LuaStyle;
-    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, CString LuaStyle, lua_State * L, std::wofstream * LuaLog, int entry);
+    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, CString LuaStyle, lua_State * L, std::wofstream * LuaLog, int entry, double geometryScale = 1, double dx = 0, double dy = 0);
 
     void ParseLuaTable(STSStyle& style, CPoint & pos, CPoint & org);
 #else
-    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse);
+    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, double geometryScale = 1, double dx = 0, double dy = 0);
 #endif
     virtual ~CClipper();
     void MakeMaskWritable();
@@ -358,7 +357,10 @@ public:
     void PlaceHorizontalRuby();
     std::vector<std::unique_ptr<SemanticColumns::Block>> m_columnBlocks;
     SemanticColumns::Block* m_columns = nullptr;
-    void ArrangeColumns();
+    std::unique_ptr<SemanticColumns::GroupWidths> m_measuredColumns, m_appliedColumns;
+    bool m_measuringColumns = false;
+    void ArrangeColumns(const SemanticColumns::GroupWidths* shared = nullptr);
+    bool SameColumnWidths(const SemanticColumns::GroupWidths* shared) const;
     bool m_hasDistortion = false, m_hasExtendedWarp = false;
     int m_warpedAnchor = 0;
     CPoint m_warpedShift = CPoint(0, 0);
@@ -372,7 +374,15 @@ public:
     void MeasureScrollRows();
     std::vector<NativeScroll::Frame> ScrollFrame(int time, int top) const;
     double m_clipOffsetX = 0, m_clipOffsetY = 0;
-    bool m_hasRectClip = false;
+    double m_clipScale = 100;
+    bool m_hasRectClip = false, m_vectorOffsetBaked = false;
+    struct VectorClip
+    {
+        CStringW drawing;
+        double divisor;
+        bool inverse;
+    };
+    std::unique_ptr<VectorClip> m_vectorClip;
     struct LineAlignment { int first, inherited, full; };
     std::map<int, LineAlignment> m_lineAlignment;
     int m_logicalLine = 0, m_textAnchor = -1, m_textWidth = 0;
@@ -487,7 +497,8 @@ class CRenderedTextSubtitle : public CSimpleTextSubtitle, public ISubPicProvider
     double CalcAnimation(double dst, double src, bool fAnimate);
 
     CSubtitle* GetSubtitle(int entry, const std::vector<OverrideTag>* actorPatch,
-                           bool measuringLayout = false);
+                           bool measuringLayout = false, bool measuringColumns = false,
+                           const SemanticColumns::GroupWidths* sharedColumns = nullptr);
 
 protected:
     virtual void OnChanged();

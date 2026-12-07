@@ -1144,6 +1144,15 @@ bool Rasterizer::CreateOutlineRings(const std::vector<OutlineTarget>& layers, Ra
             return false;
         initMask(*layer.mask);
         SubtractOutlineSpans(mWideOutline, *inner, layer.mask->mOutline, 0);
+        if (layer.contour)
+        {
+            auto shapes = std::make_unique<ContourShapes>();
+            shapes->inner = *inner;
+            shapes->outer = mWideOutline;
+            shapes->innerX = shapes->outerX = mPathOffsetX;
+            shapes->innerY = shapes->outerY = mPathOffsetY;
+            layer.mask->m_contourShapes = std::move(shapes);
+        }
         mWideOutline.swap(previous);
         inner = &previous;
     }
@@ -1155,6 +1164,154 @@ bool Rasterizer::CreateOutlineRings(const std::vector<OutlineTarget>& layers, Ra
     mWideOutline.clear();
     mWideBorder = 0;
     return true;
+}
+
+void Rasterizer::PrepareBoxContour(size_t split)
+{
+    m_contourShapes.reset();
+    if (split == 0 || split >= mPathPoints) return;
+    Rasterizer outer, inner;
+    if (!outer.CopyPath(mpPathPoints, mpPathTypes, split) || !outer.ScanConvert() ||
+        !inner.CopyPath(mpPathPoints + split, mpPathTypes + split, mPathPoints - split) || !inner.ScanConvert())
+        return;
+    auto shapes = std::make_unique<ContourShapes>();
+    shapes->inner = std::move(inner.mOutline);
+    shapes->outer = std::move(outer.mOutline);
+    shapes->innerX = inner.mPathOffsetX;
+    shapes->innerY = inner.mPathOffsetY;
+    shapes->outerX = outer.mPathOffsetX;
+    shapes->outerY = outer.mPathOffsetY;
+    m_contourShapes = std::move(shapes);
+}
+
+namespace
+{
+struct BoundarySite { int index; float height, start; };
+
+// Compute distance to the interpolated 50% coverage boundary along one axis.
+void ContourCrossings(const BYTE* coverage, ptrdiff_t stride, int length, float* distance)
+{
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    int first = 0, previous = 0;
+    float left = -infinity;
+    for (int i = 0; i <= length; ++i)
+    {
+        const int current = i < length ? coverage[i * stride] : 0;
+        if (i != length && (previous >= 32) == (current >= 32))
+        {
+            previous = current;
+            continue;
+        }
+        const float right = (previous >= 32) != (current >= 32) ?
+            i - 1 + (31.5f - previous) / (current - previous) : infinity;
+        for (; first < i; ++first)
+        {
+            const float delta = (std::min)(first - left, right - first);
+            distance[first * stride] = delta * delta;
+        }
+        previous = current;
+        left = right;
+    }
+}
+
+// Complete the Euclidean distance transform using the lower envelope of parabolas.
+void ContourDistances(float* distance, ptrdiff_t stride, int length, BoundarySite* sites)
+{
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    int count = 0;
+    for (int i = 0; i < length; ++i)
+    {
+        const float height = distance[i * stride];
+        if (!std::isfinite(height)) continue;
+        float start = -infinity;
+        while (count)
+        {
+            const auto& last = sites[count - 1];
+            start = .5f * (i + last.index + (height - last.height) / (i - last.index));
+            if (start > last.start) break;
+            --count;
+        }
+        sites[count] = {i, height, count ? start : -infinity};
+        ++count;
+    }
+    if (!count) return;
+    for (int i = 0, active = 0; i < length; ++i)
+    {
+        while (active + 1 < count && sites[active + 1].start < i) ++active;
+        const float delta = float(i - sites[active].index);
+        distance[i * stride] = delta * delta + sites[active].height;
+    }
+}
+}
+
+void Rasterizer::RasterizeContour(int xsub, int ysub)
+{
+    m_contourField.reset();
+    if (!m_contourShapes && (!m_primaryContour || mWideOutline.empty())) return;
+    const int width = mOverlayWidth, height = mOverlayHeight;
+    if (width <= 0 || height <= 0 || width > (16 * 1024 * 1024) / height) return;
+    const size_t size = size_t(width) * height;
+    try
+    {
+        std::vector<BYTE> coverage(size);
+        std::vector<float> inside(size), outside(size), vertical(size);
+        std::vector<BoundarySite> sites((std::max)(width, height));
+        const auto build = [&](const tSpanBuffer& spans, int moveX, int moveY, std::vector<float>& distance) {
+            std::fill(coverage.begin(), coverage.end(), BYTE(0));
+            for (const auto& span : spans)
+            {
+                const int y = (int(span.first >> 32) - 0x40000000 + ysub + moveY) >> 3;
+                if (y < 0 || y >= height) continue;
+                const int left = (std::max)(0, int(span.first & 0xffffffff) - 0x40000000 + xsub + moveX);
+                const int right = (std::min)(width * 8, int(span.second & 0xffffffff) - 0x40000000 + xsub + moveX);
+                for (int x = left; x < right;)
+                {
+                    const int next = (std::min)(right, (x | 7) + 1);
+                    coverage[size_t(y) * width + (x >> 3)] += BYTE(next - x);
+                    x = next;
+                }
+            }
+            for (int y = 0; y < height; ++y)
+                ContourCrossings(coverage.data() + size_t(y) * width, 1, width, distance.data() + size_t(y) * width);
+            for (int x = 0; x < width; ++x)
+            {
+                ContourCrossings(coverage.data() + x, width, height, vertical.data() + x);
+                ContourDistances(distance.data() + x, width, height, sites.data());
+            }
+            for (int y = 0; y < height; ++y)
+                ContourDistances(vertical.data() + size_t(y) * width, 1, width, sites.data());
+            for (size_t i = 0; i < size; ++i)
+                distance[i] = std::copysign(std::sqrt((std::min)(distance[i], vertical[i])), coverage[i] >= 32 ? -1.f : 1.f);
+        };
+        if (m_contourShapes)
+        {
+            const auto& shapes = *m_contourShapes;
+            build(shapes.inner, shapes.innerX - mPathOffsetX, shapes.innerY - mPathOffsetY, inside);
+            build(shapes.outer, shapes.outerX - mPathOffsetX, shapes.outerY - mPathOffsetY, outside);
+        }
+        else
+        {
+            build(mOutline, 0, 0, inside);
+            build(mWideOutline, 0, 0, outside);
+        }
+        auto field = std::make_shared<KfxPaint::ContourField>();
+        field->width = width;
+        field->pixels.resize(size);
+        for (size_t i = 0; i < size; ++i)
+        {
+            const float a = inside[i], b = outside[i];
+            const float thickness = std::abs(a - b);
+            const float depth = std::signbit(a) ? 0.f : b >= 0 || !std::isfinite(a) ? 1.f :
+                thickness > 0 && std::isfinite(thickness) ? a / thickness : .5f;
+            field->pixels[i] = {std::uint16_t(depth * 65535 + .5f), std::uint16_t(std::isfinite(thickness) ?
+                (std::min)(65535.f, thickness * 4 + .5f) : 4.f)};
+        }
+        m_contourField = std::move(field);
+    }
+    catch (const std::bad_alloc&)
+    {
+        // Optional paint geometry falls back to the solid channel.
+    }
 }
 #endif
 
@@ -1225,6 +1382,9 @@ bool Rasterizer::Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlurX,
 
     mOverlayWidth = ((width + 7) >> 3) + 1;
     mOverlayHeight = ((height + 14) >> 3) + 1;
+#ifdef _VSMOD
+    RasterizeContour(xsub, ysub);
+#endif
 
     mpOverlayBuffer = DNew byte[2 * mOverlayWidth * mOverlayHeight];
     memset(mpOverlayBuffer, 0, 2 * mOverlayWidth * mOverlayHeight);
@@ -1503,9 +1663,11 @@ class COverlayKfxPaint : public COverlayGetter
                 u = KfxPaint::Unit(double(gradient.xoffset + x) / gradient.width);
                 v = KfxPaint::Unit(1.0 - double(y) / gradient.height);
             }
-            if (rgb.Active()) color = rgb.At(px, py, u, v);
+            const auto contour = draw.contour ? draw.contour->At(gradient.xoffset + x,
+                gradient.yoffset + draw.info.h - 1 - y) : KfxPaint::ContourSample{};
+            if (rgb.Active()) color = rgb.At(px, py, u, v, contour);
             if (alpha.Active())
-                opacity = ((255 - alpha.At(px, py, u, v)) * (255 - gradient.fadalpha) + 127) / 255;
+                opacity = ((255 - alpha.At(px, py, u, v, contour)) * (255 - gradient.fadalpha) + 127) / 255;
         }
         if (dots[slice].Sample(gradient.xoffset + x, gradient.yoffset + draw.info.h - 1 - y))
             color = dots[slice].color;
@@ -1544,7 +1706,7 @@ public:
                 }
                 samplers[slice][component].Prepare(source.get(),
                     {double(rect.left), double(rect.top), double(rect.right), double(rect.bottom)},
-                    draw.paintScaleX, draw.paintScaleY, component != 0, draw.gradient.paintOffsetY / 8.);
+                    draw.paintScaleX, draw.paintScaleY, component != 0);
             }
     }
 
@@ -1644,8 +1806,7 @@ struct PositionedDraw
             int((std::max)(int64_t(0), (std::min)(int64_t(source.bounds.Width()),
                 int64_t(int32_t(source.info.sw[3])) + 1 - source.info.xo))))
     {
-        opacity.Prepare(draw.gradient.positionedOpacity.get(), {}, draw.paintScaleX, draw.paintScaleY, true,
-            draw.gradient.paintOffsetY / 8.);
+        opacity.Prepare(draw.gradient.positionedOpacity.get(), {}, draw.paintScaleX, draw.paintScaleY, true);
     }
 
     void Sample(int y, int left, float* above)
@@ -1914,6 +2075,7 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int x
     draw.gradient.yoffset = yo;
     draw.gradient.clipDiff = (std::max)(0, yBeforeClip + mOverlayHeight - int(clipRect.bottom));
     draw.colorType = typ;
+    if (mod_grad.paint && (typ == 2 || typ == 3)) draw.contour = m_contourField;
     if (boundary) draw.boundary = *boundary;
     draw.reversePaint = reversePaint && mod_grad.paint;
     if (mod_grad.paint)

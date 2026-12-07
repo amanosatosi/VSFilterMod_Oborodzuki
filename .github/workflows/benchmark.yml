@@ -2,7 +2,7 @@ name: Renderer benchmarks
 
 on:
   push:
-    branches: [develop/oborodzuki, feature/parallel-event-rendering, codex/kfx-paint-extensions, codex/mangetsu-extensions-round-2, codex/mangetsu-extensions-round-3, codex/mangetsu-extensions-round-4, astra/extra-optimization-JustInCase]
+    branches: [develop/oborodzuki, feature/parallel-event-rendering, codex/kfx-paint-extensions, codex/mangetsu-extensions-round-2, codex/mangetsu-extensions-round-3, codex/mangetsu-extensions-round-4, codex/mangetsu-parity-update, astra/extra-optimization-JustInCase]
     paths:
       - 'src/**'
       - 'include/**'
@@ -44,10 +44,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $mangetsu = '39499c79d933c3fdd30c669964d2758a7721d679'
+          $baseline = '79db5609394b6f27465cd7f24ccf804f803e075e'
+          if ($env:GITHUB_REF_NAME -eq 'codex/mangetsu-parity-update') {
+              $baseline = '1d08b5721c885703b02c52d179106f1596d54492'
+              $mangetsu = 'd1116c44d897d85ee40842b1f8b9289a29d97d87'
+          }
           $inputs = @(
               @{ kind = 'candidate'; repository = $env:GITHUB_REPOSITORY; ref = $env:GITHUB_SHA },
               @{ kind = 'original'; repository = 'Masaiki/VSFilterMod'; ref = '64ea41f6cf58c2e60e4ede75fe0a56de76ffef54' },
-              @{ kind = 'baseline'; repository = $env:GITHUB_REPOSITORY; ref = '79db5609394b6f27465cd7f24ccf804f803e075e' },
+              @{ kind = 'baseline'; repository = $env:GITHUB_REPOSITORY; ref = $baseline },
               @{ kind = 'mangetsu'; repository = 'amanosatosi/libassmod'; ref = $mangetsu }
           )
           $digest = (Get-FileHash -LiteralPath .github/ci/op.fx.4testing.ass).Hash.ToLowerInvariant()
