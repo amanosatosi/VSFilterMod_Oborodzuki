@@ -17,6 +17,7 @@ permissions:
   contents: read
   actions: read
 env:
+  CONTOUR_MANGETSU: d1116c44d897d85ee40842b1f8b9289a29d97d87
   MANGETSU_REVISION: "${{ github.ref_name == 'codex/mangetsu-parity-update' && 'd1116c44d897d85ee40842b1f8b9289a29d97d87' || '39499c79d933c3fdd30c669964d2758a7721d679' }}"
   PARITY_BASE: 5a77e19fba92bd012e65e1ad26e6ccf9449c24ed
   VCPKG_REVISION: f3419f137f1a1e79b33b880ae6845f873d87820b
@@ -26,11 +27,8 @@ env:
   KFX_ROUND4: "${{ github.ref_name == 'codex/mangetsu-extensions-round-4' || github.ref_name == 'codex/mangetsu-parity-update' || github.ref_name == 'astra/extra-optimization-JustInCase' }}"
   KFX_ROUND3: "${{ github.ref_name == 'codex/mangetsu-extensions-round-3' || github.ref_name == 'codex/mangetsu-extensions-round-4' || github.ref_name == 'codex/mangetsu-parity-update' || github.ref_name == 'astra/extra-optimization-JustInCase' }}"
 jobs:
-  contour-comparison:
-    if: github.event_name == 'workflow_dispatch' && inputs.contour_comparison
-    uses: ./.github/workflows/contour-engine-comparison.yml
   build:
-    if: github.event_name != 'workflow_dispatch' || !inputs.contour_comparison
+    if: ${{ !inputs.contour_comparison && !contains(github.event.head_commit.message, 'Contour-Engine comparison') }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +64,7 @@ jobs:
             hosts/
           if-no-files-found: error
   build-mangetsu:
-    if: github.event_name != 'workflow_dispatch' || !inputs.contour_comparison
+    if: ${{ !inputs.contour_comparison && !contains(github.event.head_commit.message, 'Contour-Engine comparison') }}
     name: Build pinned Mangetsu for shared metadata and KFX paint tests
     runs-on: windows-2022
     timeout-minutes: 40
@@ -228,3 +226,209 @@ jobs:
         with:
           name: worker-profile-${{ github.sha }}
           path: worker-profile/
+
+  engine-build:
+    if: inputs.contour_comparison || contains(github.event.head_commit.message, 'Contour-Engine comparison')
+    runs-on: windows-2022
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: baseline
+            revision: 5a77e19fba92bd012e65e1ad26e6ccf9449c24ed
+            component: candidate
+          - name: candidate
+            revision: fced403b023dd14f88ba73cc676698c0055f9455
+            component: candidate
+          - name: baseline-profile
+            revision: 5839743a83e4911ac7cbdebf095f7c264b4e7423
+            component: profile
+          - name: candidate-profile
+            revision: fced403b023dd14f88ba73cc676698c0055f9455
+            component: profile
+          - name: mangetsu
+            component: mangetsu
+          - name: mangetsu-profile
+            component: mangetsu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.component != 'mangetsu'
+        with:
+          ref: ${{ matrix.revision }}
+          path: contour-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.component == 'mangetsu'
+        with:
+          repository: amanosatosi/libassmod
+          ref: ${{ env.CONTOUR_MANGETSU }}
+          path: benchmark-source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: matrix.component == 'mangetsu'
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_REVISION }}
+          path: benchmark-vcpkg
+          persist-credentials: false
+      - uses: actions/cache@v4
+        if: matrix.component == 'mangetsu'
+        with:
+          path: vcpkg-binaries
+          key: parallel-mangetsu-vcpkg-${{ env.VCPKG_REVISION }}-${{ runner.os }}
+      - name: Compile Oborodzuki
+        if: matrix.component != 'mangetsu'
+        env:
+          COMPONENT: ${{ matrix.component }}
+          REVISION: ${{ matrix.revision }}
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          cd contour-source
+          pwsh -NoProfile -File ..\.github\ci\build-bench-component.ps1 -Component "%COMPONENT%" -Revision "%REVISION%" || exit /b 1
+      - name: Instrument Mangetsu in the diagnostic checkout
+        if: matrix.name == 'mangetsu-profile'
+        run: python .github/parallel/instrument-mangetsu-contours.py benchmark-source $env:CONTOUR_MANGETSU
+      - name: Compile Mangetsu
+        if: matrix.component == 'mangetsu'
+        shell: cmd
+        env:
+          PROFILE_OPTION: ${{ matrix.name == 'mangetsu-profile' && '-MangetsuProfile' || '' }}
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          where nasm >nul 2>&1 || choco install nasm --yes --no-progress || exit /b 1
+          set "PATH=%ProgramFiles%\NASM;%PATH%"
+          pwsh -NoProfile -File .github\ci\build-bench-component.ps1 -Component mangetsu -Revision "%CONTOUR_MANGETSU%" %PROFILE_OPTION% || exit /b 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comparison-${{ matrix.name }}
+          path: ${{ matrix.component == 'mangetsu' && 'bundle/' || 'contour-source/bundle/' }}
+          if-no-files-found: error
+
+  engine-harness:
+    if: inputs.contour_comparison || contains(github.event.head_commit.message, 'Contour-Engine comparison')
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amanosatosi/libassmod
+          ref: ${{ env.CONTOUR_MANGETSU }}
+          path: benchmark-source
+          sparse-checkout: libass
+          persist-credentials: false
+      - name: Compile the CSRI and RGBA host
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          pwsh -NoProfile -File .github\ci\build-bench-component.ps1 -Component harness -Revision "%GITHUB_SHA%" || exit /b 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comparison-host
+          path: bundle/
+
+  engine-semantic:
+    needs: engine-build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comparison-*
+          path: comparison-builds
+      - name: Verify both engines and capture representative frames
+        run: python .github/parallel/contour-semantics.py comparison-builds contour-frames
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contour-frame-verification
+          path: contour-frames/
+          if-no-files-found: error
+
+  engine-compare:
+    needs: [engine-build, engine-harness, engine-semantic]
+    runs-on: windows-2022
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        resolution: [1080, 2160]
+        batch: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comparison-*
+          path: comparison-builds
+      - name: Record the CPU, font and build environment
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force contour-output | Out-Null
+          @{
+            cpu = @(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
+            memory = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+            image = $env:ImageVersion
+            arial_sha256 = (Get-FileHash "$env:WINDIR\Fonts\arial.ttf").Hash
+            resolution = ${{ matrix.resolution }}
+            batch = ${{ matrix.batch }}
+            build_info = @(Get-ChildItem comparison-builds -Recurse -Filter build.json | ForEach-Object {
+              @{ bundle = $_.Directory.Name; metadata = (Get-Content $_.FullName -Raw | ConvertFrom-Json) }
+            })
+          } | ConvertTo-Json -Depth 7 | Set-Content contour-output/environment.json
+      - name: Run same-runner alternating comparisons
+        run: python .github/parallel/compare-contour-renderers.py contour-output --host comparison-builds/comparison-host/render-bench.exe --resolution ${{ matrix.resolution }} --batch ${{ matrix.batch }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: engine-results-${{ matrix.resolution }}-${{ matrix.batch }}
+          path: |
+            contour-output/environment.json
+            contour-output/comparison-trials.json
+
+  engine-profile:
+    needs: [engine-build, engine-harness, engine-semantic]
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: comparison-*
+          path: comparison-builds
+      - name: Collect separate diagnostic measurements
+        run: python .github/parallel/compare-contour-renderers.py contour-profile --host comparison-builds/comparison-host/render-bench.exe --profile
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: contour-engine-profiles
+          path: contour-profile/profile-results.json
+
+  engine-report:
+    needs: engine-compare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: engine-results-*
+          path: engine-results
+      - name: Publish comparison tables
+        run: python .github/parallel/compare-contour-renderers.py report --summarise engine-results
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contour-engine-comparison
+          path: report/
+          if-no-files-found: error
