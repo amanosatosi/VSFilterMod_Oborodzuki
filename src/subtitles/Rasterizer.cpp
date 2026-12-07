@@ -1253,10 +1253,25 @@ void Rasterizer::RasterizeContour(int xsub, int ysub)
     const size_t size = size_t(width) * height;
     try
     {
-        std::vector<BYTE> coverage(size);
-        std::vector<float> inside(size), outside(size), vertical(size);
-        std::vector<BoundarySite> sites((std::max)(width, height));
+        PROFILE_RENDER_COUNT(ContourFieldMiss, 1);
+        std::vector<BYTE> coverage;
+        std::vector<float> inside, outside, vertical;
+        std::vector<BoundarySite> sites;
+        {
+            PROFILE_RENDER_STAGE(ContourAllocation);
+            coverage.resize(size);
+            inside.resize(size);
+            outside.resize(size);
+            vertical.resize(size);
+            sites.resize((std::max)(width, height));
+            PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 5);
+            PROFILE_RENDER_COUNT(ContourAllocatedBytes, size * (sizeof(BYTE) + 3 * sizeof(float)) + sites.size() * sizeof(BoundarySite));
+        }
         const auto build = [&](const tSpanBuffer& spans, int moveX, int moveY, std::vector<float>& distance) {
+            PROFILE_RENDER_STAGE(ContourBoundary);
+            PROFILE_RENDER_COUNT(ContourBoundaryMiss, 1);
+            {
+            PROFILE_RENDER_STAGE(ContourCoverage);
             std::fill(coverage.begin(), coverage.end(), BYTE(0));
             for (const auto& span : spans)
             {
@@ -1271,15 +1286,24 @@ void Rasterizer::RasterizeContour(int xsub, int ysub)
                     x = next;
                 }
             }
-            for (int y = 0; y < height; ++y)
-                ContourCrossings(coverage.data() + size_t(y) * width, 1, width, distance.data() + size_t(y) * width);
-            for (int x = 0; x < width; ++x)
-            {
-                ContourCrossings(coverage.data() + x, width, height, vertical.data() + x);
-                ContourDistances(distance.data() + x, width, height, sites.data());
             }
-            for (int y = 0; y < height; ++y)
-                ContourDistances(vertical.data() + size_t(y) * width, 1, width, sites.data());
+            {
+                PROFILE_RENDER_STAGE(ContourCrossings);
+                for (int y = 0; y < height; ++y)
+                    ContourCrossings(coverage.data() + size_t(y) * width, 1, width, distance.data() + size_t(y) * width);
+                for (int x = 0; x < width; ++x)
+                    ContourCrossings(coverage.data() + x, width, height, vertical.data() + x);
+            }
+            {
+                PROFILE_RENDER_STAGE(ContourVertical);
+                for (int x = 0; x < width; ++x)
+                    ContourDistances(distance.data() + x, width, height, sites.data());
+            }
+            {
+                PROFILE_RENDER_STAGE(ContourHorizontal);
+                for (int y = 0; y < height; ++y)
+                    ContourDistances(vertical.data() + size_t(y) * width, 1, width, sites.data());
+            }
             for (size_t i = 0; i < size; ++i)
                 distance[i] = std::copysign(std::sqrt((std::min)(distance[i], vertical[i])), coverage[i] >= 32 ? -1.f : 1.f);
         };
@@ -1294,9 +1318,16 @@ void Rasterizer::RasterizeContour(int xsub, int ysub)
             build(mOutline, 0, 0, inside);
             build(mWideOutline, 0, 0, outside);
         }
-        auto field = std::make_shared<KfxPaint::ContourField>();
-        field->width = width;
-        field->pixels.resize(size);
+        std::shared_ptr<KfxPaint::ContourField> field;
+        {
+            PROFILE_RENDER_STAGE(ContourAllocation);
+            field = std::make_shared<KfxPaint::ContourField>();
+            field->width = width;
+            field->pixels.resize(size);
+            PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 2);
+            PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(KfxPaint::ContourField) + size * sizeof(KfxPaint::ContourField::Pixel));
+        }
+        PROFILE_RENDER_STAGE(ContourField);
         for (size_t i = 0; i < size; ++i)
         {
             const float a = inside[i], b = outside[i];
@@ -1723,6 +1754,9 @@ void OverlayDraw::Blend(int top, int bottom) const
         return;
 
     PROFILE_RENDER_STAGE(Composite);
+#ifdef _VSMOD
+    PROFILE_RENDER_WHEN(ContourComposite, contour != nullptr);
+#endif
     RasterizerNfo band = info;
     const ptrdiff_t skip = first - bounds.top;
     band.dst = reinterpret_cast<DWORD*>(reinterpret_cast<BYTE*>(band.dst) + skip * band.pitch);

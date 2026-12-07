@@ -32,6 +32,20 @@ enum class RenderStage {
     NativeShapeHit,
     NativeLayout,
     NativeProjection,
+    ContourAllocation,
+    ContourCoverage,
+    ContourCrossings,
+    ContourHorizontal,
+    ContourVertical,
+    ContourBoundary,
+    ContourField,
+    ContourComposite,
+    ContourFieldHit,
+    ContourFieldMiss,
+    ContourBoundaryHit,
+    ContourBoundaryMiss,
+    ContourAllocatedBuffers,
+    ContourAllocatedBytes,
     Count
 };
 
@@ -41,7 +55,11 @@ constexpr const char* RenderStageNames[] = {
     "active_events", "overrides", "animation", "layout", "collision", "mask", "cache",
     "gdi_metrics", "gdi_path", "text_measure_hit", "glyph_path_hit", "event_paint", "band_plan",
     "paint_bounds", "paint_projection", "paint_stops", "sample_clip",
-    "native_shape", "native_shape_hit", "native_layout", "native_projection"
+    "native_shape", "native_shape_hit", "native_layout", "native_projection",
+    "contour_allocation", "contour_coverage", "contour_crossings", "contour_horizontal",
+    "contour_vertical", "contour_boundary", "contour_field", "contour_composite",
+    "contour_field_hit", "contour_field_miss", "contour_boundary_hit", "contour_boundary_miss",
+    "contour_allocated_buffers", "contour_allocated_bytes"
 };
 static_assert(sizeof(RenderStageNames) / sizeof(*RenderStageNames) == static_cast<unsigned>(RenderStage::Count),
     "Missing render stage name");
@@ -84,24 +102,32 @@ inline RenderProfile& render_profile()
 }
 
 class RenderStageScope {
-    RenderProfile& profile;
-    int parent;
+    RenderProfile* profile = nullptr;
+    int parent = -1;
 public:
-    explicit RenderStageScope(RenderStage stage) : profile(render_profile()), parent(profile.active)
+    explicit RenderStageScope(RenderStage stage, bool enabled = true)
     {
-        profile.charge(RenderProfile::Clock::now());
-        profile.active = static_cast<int>(stage);
-        ++profile.calls[profile.active];
+        if (!enabled) return;
+        profile = &render_profile();
+        parent = profile->active;
+        profile->charge(RenderProfile::Clock::now());
+        profile->active = static_cast<int>(stage);
+        ++profile->calls[profile->active];
     }
 
     ~RenderStageScope()
     {
-        profile.charge(RenderProfile::Clock::now());
-        profile.active = parent;
+        if (!profile) return;
+        profile->charge(RenderProfile::Clock::now());
+        profile->active = parent;
     }
 };
 
 #define PROFILE_RENDER_STAGE(stage) RenderStageScope profile_scope_##stage(RenderStage::stage)
+#define PROFILE_RENDER_WHEN(stage, condition) RenderStageScope profile_scope_##stage(RenderStage::stage, condition)
+#define PROFILE_RENDER_COUNT(stage, amount) (render_profile().calls[static_cast<unsigned>(RenderStage::stage)] += (amount))
 #else
 #define PROFILE_RENDER_STAGE(stage)
+#define PROFILE_RENDER_WHEN(stage, condition)
+#define PROFILE_RENDER_COUNT(stage, amount)
 #endif

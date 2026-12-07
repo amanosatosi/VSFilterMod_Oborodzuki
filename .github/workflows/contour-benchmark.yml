@@ -1,0 +1,40 @@
+name: Contour geometry benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/mangetsu-parity-update]
+    paths: ['src/**', '.github/parallel/**', '.github/workflows/contour-benchmark.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  baseline-profile:
+    if: contains(github.event.head_commit.message, 'Contour-Baseline profile')
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: amanosatosi/libassmod
+          ref: d1116c44d897d85ee40842b1f8b9289a29d97d87
+          path: mangetsu-headers
+          sparse-checkout: libass
+          persist-credentials: false
+      - name: Compile the instrumented Round 5 renderer and benchmark host
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          pwsh -NoProfile -File .github\ci\build-bench-component.ps1 -Component profile -Revision "%GITHUB_SHA%" || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /MT /Imangetsu-headers\libass .github\ci\render-bench.cpp /Fe:render-bench.exe || exit /b 1
+      - name: Profile animated contour borders
+        run: python .github/parallel/contour-profile.py ./render-bench.exe contour-results bundle/renderer.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contour-baseline-profile
+          path: contour-results/contour-profile.json
+          if-no-files-found: error

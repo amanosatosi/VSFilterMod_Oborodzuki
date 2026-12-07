@@ -59,13 +59,23 @@ CSRIAPI void csri_oborodzuki_profile_reset()
     render_profile() = RenderProfile{};
 }
 
-CSRIAPI void csri_oborodzuki_profile_read_v3(uint64_t* ns, uint64_t* calls)
+static void read_render_profile(uint64_t* ns, uint64_t* calls, unsigned count)
 {
     const auto& profile = render_profile();
-    for (unsigned i = 0; i < static_cast<unsigned>(RenderStage::Count); ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         ns[i] = profile.ns[i];
         calls[i] = profile.calls[i];
     }
+}
+
+CSRIAPI void csri_oborodzuki_profile_read_v3(uint64_t* ns, uint64_t* calls)
+{
+    read_render_profile(ns, calls, static_cast<unsigned>(RenderStage::ContourAllocation));
+}
+
+CSRIAPI void csri_oborodzuki_profile_read_v4(uint64_t* ns, uint64_t* calls)
+{
+    read_render_profile(ns, calls, static_cast<unsigned>(RenderStage::Count));
 }
 #endif
 
