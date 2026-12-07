@@ -93,7 +93,6 @@ struct OverlayDraw
     KfxPaint::Fade paintFade;
     KfxPaint::PaintBoundary boundary;
     std::shared_ptr<const KfxPaint::ContourField> contour;
-    int contourX = 0, contourY = 0;
     double paintScaleX = 1, paintScaleY = 1;
     bool reversePaint = false;
     const OverlayDrawList* captureOwner = nullptr;
@@ -199,7 +198,6 @@ private:
     struct ContourShapes;
     std::unique_ptr<ContourShapes> m_contourShapes;
     std::shared_ptr<const KfxPaint::ContourField> m_contourField;
-    int m_contourX = 0, m_contourY = 0;
     bool m_primaryContour = false;
     void RasterizeContour(int xsub, int ysub);
     struct ContourEdge { LONG x0, y0, x1, y1; unsigned contour; };

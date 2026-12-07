@@ -1243,41 +1243,15 @@ namespace
 {
 struct BoundarySite { int index; float height, start; };
 
-// Compute distance to the interpolated 50% coverage boundary along one axis.
-void ContourCrossings(const BYTE* coverage, ptrdiff_t stride, int length, float* distance)
-{
-    constexpr float infinity = std::numeric_limits<float>::infinity();
-    int first = 0, previous = 0;
-    float left = -infinity;
-    for (int i = 0; i <= length; ++i)
-    {
-        const int current = i < length ? coverage[i * stride] : 0;
-        if (i != length && (previous >= 32) == (current >= 32))
-        {
-            previous = current;
-            continue;
-        }
-        const float right = (previous >= 32) != (current >= 32) ?
-            i - 1 + (31.5f - previous) / (current - previous) : infinity;
-        for (; first < i; ++first)
-        {
-            const float delta = (std::min)(first - left, right - first);
-            distance[first * stride] = delta * delta;
-        }
-        previous = current;
-        left = right;
-    }
-}
-
-// Complete the Euclidean distance transform using the lower envelope of parabolas.
-void ContourDistances(float* distance, ptrdiff_t stride, int length, BoundarySite* sites)
+// The finite sites are shared by all lines in this pass. Keep the legacy
+// parabola intersections and their tie breaking in the original grid.
+void ContourDistances(float* distance, int length, const std::vector<int>& active, BoundarySite* sites)
 {
     constexpr float infinity = std::numeric_limits<float>::infinity();
     int count = 0;
-    for (int i = 0; i < length; ++i)
+    for (const int i : active)
     {
-        const float height = distance[i * stride];
-        if (!std::isfinite(height)) continue;
+        const float height = distance[i];
         float start = -infinity;
         while (count)
         {
@@ -1289,12 +1263,24 @@ void ContourDistances(float* distance, ptrdiff_t stride, int length, BoundarySit
         sites[count] = {i, height, count ? start : -infinity};
         ++count;
     }
-    if (!count) return;
-    for (int i = 0, active = 0; i < length; ++i)
+    if (!count)
     {
-        while (active + 1 < count && sites[active + 1].start < i) ++active;
-        const float delta = float(i - sites[active].index);
-        distance[i * stride] = delta * delta + sites[active].height;
+        std::fill_n(distance, length, infinity);
+        return;
+    }
+    int first = 0;
+    for (int site = 0; site < count; ++site)
+    {
+        const float next = site + 1 < count ? sites[site + 1].start : infinity;
+        // The old sample loop changed sites only when start < pixel index.
+        const int end = next < 0 ? 0 : next >= length - 1 ? length : int(next) + 1;
+        const int index = sites[site].index;
+        const float height = sites[site].height;
+        for (; first < end; ++first)
+        {
+            const float delta = float(first - index);
+            distance[first] = delta * delta + height;
+        }
     }
 }
 
@@ -1386,10 +1372,27 @@ public:
     template<class Build>
     std::shared_ptr<const Value> Get(ContourKey key, size_t bytes, bool& hit, Build build)
     {
+        return Get(std::move(key), bytes, hit, build, [bytes](const Value&) { return bytes; });
+    }
+
+    template<class Build, class SizeOf>
+    std::shared_ptr<const Value> Get(ContourKey key, size_t bytes, bool& hit, Build build, SizeOf payloadSize)
+    {
         constexpr size_t capacity = Budget / 8;
         const auto hash = key.Hash();
         auto& shard = shards[(hash ^ (hash >> 29)) % shards.size()];
-        const size_t charge = bytes + sizeof(Entry) + key.RetainedGeometryBytes();
+        const size_t overhead = sizeof(Entry) + key.RetainedGeometryBytes();
+        const size_t charge = bytes + overhead;
+        const auto evict = [&](size_t needed) {
+            while (shard.bytes + needed > capacity)
+            {
+                auto victim = std::find_if(shard.entries.rbegin(), shard.entries.rend(),
+                    [](const std::shared_ptr<Entry>& item) { return item.use_count() == 1; });
+                if (victim == shard.entries.rend()) break;
+                shard.bytes -= (*victim)->bytes;
+                shard.entries.erase(std::prev(victim.base()));
+            }
+        };
         std::shared_ptr<Entry> entry;
         if (charge <= capacity)
         {
@@ -1403,14 +1406,7 @@ public:
             }
             else
             {
-                while (shard.bytes + charge > capacity)
-                {
-                    auto victim = std::find_if(shard.entries.rbegin(), shard.entries.rend(),
-                        [](const std::shared_ptr<Entry>& item) { return item.use_count() == 1; });
-                    if (victim == shard.entries.rend()) break;
-                    shard.bytes -= (*victim)->bytes;
-                    shard.entries.erase(std::prev(victim.base()));
-                }
+                evict(charge);
                 if (shard.bytes + charge <= capacity)
                 {
                     entry = std::make_shared<Entry>(key, charge);
@@ -1428,7 +1424,24 @@ public:
         }
         std::lock_guard<std::mutex> once(entry->mutex);
         hit = entry->value != nullptr;
-        if (!hit) entry->value = build();
+        if (!hit)
+        {
+            entry->value = build();
+            const size_t actual = payloadSize(*entry->value) + overhead;
+            if (actual != charge)
+            {
+                std::lock_guard<std::mutex> lock(shard.mutex);
+                shard.bytes -= entry->bytes;
+                if (actual <= capacity) evict(actual);
+                if (shard.bytes + actual <= capacity)
+                {
+                    entry->bytes = actual;
+                    shard.bytes += actual;
+                }
+                else
+                    shard.entries.remove(entry);
+            }
+        }
         return entry->value;
     }
 };
@@ -1439,11 +1452,89 @@ struct DistanceField
     std::unique_ptr<float[]> samples;
 };
 
+struct Crossing
+{
+    int coordinate;
+    BYTE previous, current;
+};
+
+struct TraceSet
+{
+    struct Line { int coordinate; size_t first, end; };
+    std::vector<Line> lines;
+    std::vector<Crossing> crossings;
+
+    void AddLine(const BYTE* coverage, ptrdiff_t stride, int length, int offset, int line)
+    {
+        const size_t first = crossings.size();
+        BYTE previous = 0;
+        for (int i = 0; i <= length; ++i)
+        {
+            const BYTE current = i < length ? coverage[i * stride] : 0;
+            if ((previous >= 32) != (current >= 32))
+            {
+                const size_t capacity = crossings.capacity();
+                crossings.push_back({offset + i, previous, current});
+                if (crossings.capacity() != capacity)
+                {
+                    PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 1);
+                    PROFILE_RENDER_COUNT(ContourAllocatedBytes, crossings.capacity() * sizeof(Crossing));
+                }
+            }
+            previous = current;
+        }
+        if (first != crossings.size()) lines.push_back({line, first, crossings.size()});
+    }
+
+    void Fill(float* output, int length, int stride, int origin, int lineOrigin, std::vector<int>& active) const
+    {
+        constexpr float infinity = std::numeric_limits<float>::infinity();
+        active.clear();
+        for (const auto& line : lines)
+        {
+            const int index = line.coordinate - lineOrigin;
+            active.push_back(index);
+            auto* distance = output + size_t(index) * stride;
+            int first = 0;
+            float left = -infinity;
+            for (size_t site = line.first; site <= line.end; ++site)
+            {
+                const bool terminal = site == line.end;
+                const int i = terminal ? length : crossings[site].coordinate - origin;
+                // Evaluate in the legacy padded grid. Computing this fraction's
+                // position in a different grid changes rounding for some edges.
+                const float right = terminal ? infinity :
+                    i - 1 + (31.5f - crossings[site].previous) / (crossings[site].current - crossings[site].previous);
+                for (; first < i; ++first)
+                {
+                    const float delta = (std::min)(first - left, right - first);
+                    distance[first] = delta * delta;
+                }
+                left = right;
+            }
+        }
+    }
+};
+
+struct BoundaryTrace
+{
+    CRect grid;
+    std::vector<BYTE> coverage;
+    TraceSet rows, columns;
+
+    size_t MemorySize() const
+    {
+        return sizeof(BoundaryTrace) + coverage.capacity() +
+            (rows.lines.capacity() + columns.lines.capacity()) * sizeof(TraceSet::Line) +
+            (rows.crossings.capacity() + columns.crossings.capacity()) * sizeof(Crossing);
+    }
+};
+
 struct ContourScratch
 {
-    std::vector<BYTE> coverage, transposedCoverage;
     std::vector<float> lines, transposed;
     std::vector<BoundarySite> sites;
+    std::vector<int> active;
 };
 
 template<class T>
@@ -1468,14 +1559,72 @@ void TransposeContour(const T* input, T* output, int width, int height)
                     output[size_t(x) * height + y] = input[size_t(y) * width + x];
 }
 
-std::shared_ptr<const DistanceField> BuildDistanceField(const BoundaryView& view)
+void AccumulateContourCoverage(const BoundaryView& view, BYTE* coverage)
+{
+    PROFILE_RENDER_STAGE(ContourCoverage);
+    const int width = view.grid.Width(), height = view.grid.Height();
+    const int startX = view.phaseX - view.grid.left * 8;
+    const int startY = view.phaseY - view.grid.top * 8;
+    for (const auto& span : view.geometry->spans)
+    {
+        const int y = (SpanY(span.first) + startY) >> 3;
+        if (y < 0 || y >= height) continue;
+        const int left = (std::max)(0, SpanX(span.first) + startX);
+        const int right = (std::min)(width * 8, SpanX(span.second) + startX);
+        if (right <= left) continue;
+        auto* row = coverage + size_t(y) * width;
+        const int first = left >> 3, last = (right - 1) >> 3;
+        if (first == last)
+            row[first] += BYTE(right - left);
+        else
+        {
+            row[first] += BYTE(8 - (left & 7));
+            for (int x = first + 1; x < last; ++x) row[x] += 8;
+            row[last] += BYTE(((right - 1) & 7) + 1);
+        }
+    }
+}
+
+std::shared_ptr<const BoundaryTrace> TraceBoundary(const BoundaryView& view)
+{
+    PROFILE_RENDER_COUNT(ContourTraceMiss, 1);
+    const int width = view.grid.Width(), height = view.grid.Height();
+    const size_t count = size_t(width) * height;
+    static thread_local std::vector<BYTE> retained;
+    std::vector<BYTE> temporary;
+    auto& transposed = count <= 512 * 1024 ? retained : temporary;
+    std::shared_ptr<BoundaryTrace> result;
+    {
+        PROFILE_RENDER_STAGE(ContourAllocation);
+        result = std::make_shared<BoundaryTrace>();
+        result->grid = view.grid;
+        ResizeContourBuffer(result->coverage, count);
+        ResizeContourBuffer(transposed, count);
+        result->rows.lines.reserve(height);
+        result->columns.lines.reserve(width);
+        PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 3);
+        PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(BoundaryTrace) + (width + height) * sizeof(TraceSet::Line));
+    }
+    auto* coverage = result->coverage.data();
+    AccumulateContourCoverage(view, coverage);
+    {
+        PROFILE_RENDER_STAGE(ContourCrossings);
+        TransposeContour(coverage, transposed.data(), width, height);
+        for (int y = 0; y < height; ++y)
+            result->rows.AddLine(coverage + size_t(y) * width, 1, width, view.grid.left, view.grid.top + y);
+        for (int x = 0; x < width; ++x)
+            result->columns.AddLine(transposed.data() + size_t(x) * height, 1, height, view.grid.top, view.grid.left + x);
+    }
+    return result;
+}
+
+std::shared_ptr<const DistanceField> BuildDistanceField(const BoundaryView& view, const BoundaryTrace& trace)
 {
     PROFILE_RENDER_STAGE(ContourBoundary);
     PROFILE_RENDER_COUNT(ContourBoundaryMiss, 1);
     const int width = view.grid.Width(), height = view.grid.Height();
     const size_t count = size_t(width) * height;
-    // An unusually large drawing should not leave a large scratch allocation
-    // attached to a worker for the rest of its renderer's lifetime.
+    // Large transient drawings do not grow retained worker buffers.
     static thread_local ContourScratch retained;
     ContourScratch temporary;
     auto& scratch = count <= 512 * 1024 ? retained : temporary;
@@ -1483,66 +1632,50 @@ std::shared_ptr<const DistanceField> BuildDistanceField(const BoundaryView& view
     result->grid = view.grid;
     {
         PROFILE_RENDER_STAGE(ContourAllocation);
-        ResizeContourBuffer(scratch.coverage, count);
-        ResizeContourBuffer(scratch.transposedCoverage, count);
         ResizeContourBuffer(scratch.lines, count);
         ResizeContourBuffer(scratch.transposed, count);
         ResizeContourBuffer(scratch.sites, (std::max)(width, height));
+        scratch.active.reserve((std::max)(width, height));
         result->samples.reset(new float[count]);
         PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 2);
         PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(DistanceField) + count * sizeof(float));
-    }
-    auto* coverage = scratch.coverage.data();
-    {
-        PROFILE_RENDER_STAGE(ContourCoverage);
-        std::fill_n(coverage, count, BYTE(0));
-        const int startX = view.phaseX - view.grid.left * 8;
-        const int startY = view.phaseY - view.grid.top * 8;
-        for (const auto& span : view.geometry->spans)
-        {
-            const int y = (SpanY(span.first) + startY) >> 3;
-            if (y < 0 || y >= height) continue;
-            const int left = (std::max)(0, SpanX(span.first) + startX);
-            const int right = (std::min)(width * 8, SpanX(span.second) + startX);
-            if (right <= left) continue;
-            auto* row = coverage + size_t(y) * width;
-            const int first = left >> 3, last = (right - 1) >> 3;
-            if (first == last)
-                row[first] += BYTE(right - left);
-            else
-            {
-                row[first] += BYTE(8 - (left & 7));
-                for (int x = first + 1; x < last; ++x) row[x] += 8;
-                row[last] += BYTE(((right - 1) & 7) + 1);
-            }
-        }
     }
     auto* lines = scratch.lines.data();
     auto* transposed = scratch.transposed.data();
     auto* output = result->samples.get();
     {
         PROFILE_RENDER_STAGE(ContourCrossings);
-        TransposeContour(coverage, scratch.transposedCoverage.data(), width, height);
-        for (int y = 0; y < height; ++y)
-            ContourCrossings(coverage + size_t(y) * width, 1, width, lines + size_t(y) * width);
-        for (int x = 0; x < width; ++x)
-            ContourCrossings(scratch.transposedCoverage.data() + size_t(x) * height, 1, height, output + size_t(x) * height);
+        trace.rows.Fill(lines, width, width, view.grid.left, view.grid.top, scratch.active);
     }
     {
         PROFILE_RENDER_STAGE(ContourVertical);
         TransposeContour(lines, transposed, width, height);
         for (int x = 0; x < width; ++x)
-            ContourDistances(transposed + size_t(x) * height, 1, height, scratch.sites.data());
-        TransposeContour(transposed, lines, height, width);
+            ContourDistances(transposed + size_t(x) * height, height, scratch.active, scratch.sites.data());
+        TransposeContour(transposed, output, height, width);
+    }
+    {
+        PROFILE_RENDER_STAGE(ContourCrossings);
+        trace.columns.Fill(transposed, height, height, view.grid.top, view.grid.left, scratch.active);
     }
     {
         PROFILE_RENDER_STAGE(ContourHorizontal);
-        TransposeContour(output, transposed, height, width);
+        TransposeContour(transposed, lines, height, width);
         for (int y = 0; y < height; ++y)
-            ContourDistances(transposed + size_t(y) * width, 1, width, scratch.sites.data());
+            ContourDistances(lines + size_t(y) * width, width, scratch.active, scratch.sites.data());
     }
     for (size_t i = 0; i < count; ++i)
-        output[i] = std::copysign(std::sqrt((std::min)(lines[i], transposed[i])), coverage[i] >= 32 ? -1.f : 1.f);
+        output[i] = std::sqrt((std::min)(output[i], lines[i]));
+    const int offsetX = trace.grid.left - view.grid.left;
+    const int offsetY = trace.grid.top - view.grid.top;
+    const int traceWidth = trace.grid.Width();
+    for (int y = 0; y < trace.grid.Height(); ++y)
+    {
+        const auto* coverage = trace.coverage.data() + size_t(y) * traceWidth;
+        auto* line = output + size_t(y + offsetY) * width + offsetX;
+        for (int x = 0; x < traceWidth; ++x)
+            if (coverage[x] >= 32) line[x] = std::copysign(line[x], -1.f);
+    }
     return result;
 }
 
@@ -1551,6 +1684,7 @@ int Phase(const BoundaryView& view) { return view.phaseX | (view.phaseY << 3); }
 
 struct ContourGeometryCache::Storage
 {
+    ContourStore<BoundaryTrace, 8 * 1024 * 1024> traces;
     ContourStore<DistanceField, 16 * 1024 * 1024> distances;
     ContourStore<KfxPaint::ContourField, 8 * 1024 * 1024> fields;
 };
@@ -1577,41 +1711,36 @@ void Rasterizer::RasterizeContour(int xsub, int ysub)
             m_contourShapes = std::move(shapes);
         }
         const auto& shapes = *m_contourShapes;
-        auto inner = BoundaryView::Make(shapes.inner, xsub + shapes.innerX - mPathOffsetX,
+        const auto inner = BoundaryView::Make(shapes.inner, xsub + shapes.innerX - mPathOffsetX,
             ysub + shapes.innerY - mPathOffsetY, width, height);
-        auto outer = BoundaryView::Make(shapes.outer, xsub + shapes.outerX - mPathOffsetX,
+        const auto outer = BoundaryView::Make(shapes.outer, xsub + shapes.outerX - mPathOffsetX,
             ysub + shapes.outerY - mPathOffsetY, width, height);
         const bool cropped = !inner.ContainsCoverage() || !outer.ContainsCoverage();
-        const CRect requested = outer.grid;
         const int dx = inner.grid.left - outer.grid.left, dy = inner.grid.top - outer.grid.top;
-        if (!cropped)
-        {
-            // Snap only the temporary storage extent. The phases and the
-            // overlay-to-field translation remain at the original precision.
-            auto grid = requested;
-            grid.SetRect((grid.left >> 3) * 8, (grid.top >> 3) * 8,
-                ((grid.right + 7) >> 3) * 8, ((grid.bottom + 7) >> 3) * 8);
-            if (FitsContourGrid(grid))
-            {
-                outer.grid = grid;
-                inner.grid = grid + CPoint(dx, dy);
-            }
-        }
         const ContourKey key{outer.geometry, inner.geometry, outer.grid, Phase(outer), Phase(inner), dx, dy, cropped};
         auto* cache = activeContourCache ? activeContourCache->storage.get() : nullptr;
         const auto build = [&] {
-            const auto distances = [&](BoundaryView view) {
+            const auto distances = [&](const BoundaryView& view) {
                 const bool clipped = !view.ContainsCoverage();
-                if (!clipped)
-                {
-                    auto common = view.grid;
-                    common.left = (common.left >> 5) * 32;
-                    common.top = (common.top >> 5) * 32;
-                    if (FitsContourGrid(common)) view.grid = common;
-                }
                 const ContourKey boundaryKey{view.geometry, {}, view.grid, Phase(view), 0, 0, 0, clipped};
                 bool hit = false;
-                const auto generate = [&] { return BuildDistanceField(view); };
+                const auto generate = [&] {
+                    auto traceView = view;
+                    const auto& support = view.geometry->support;
+                    if (!clipped && !support.IsRectEmpty())
+                        traceView.grid.SetRect((support.left + view.phaseX) >> 3,
+                            (support.top + view.phaseY) >> 3, ((support.right + view.phaseX - 1) >> 3) + 1,
+                            ((support.bottom + view.phaseY - 1) >> 3) + 1);
+                    const auto& grid = traceView.grid;
+                    const ContourKey traceKey{view.geometry, {}, grid, Phase(view), 0, 0, 0, clipped};
+                    const size_t area = size_t(grid.Width()) * grid.Height();
+                    bool traceHit = false;
+                    const auto traceBoundary = [&] { return TraceBoundary(traceView); };
+                    const auto trace = cache ? cache->traces.Get(traceKey, area, traceHit, traceBoundary,
+                        [](const BoundaryTrace& value) { return value.MemorySize(); }) : traceBoundary();
+                    if (traceHit) PROFILE_RENDER_COUNT(ContourTraceHit, 1);
+                    return BuildDistanceField(view, *trace);
+                };
                 auto field = cache ? cache->distances.Get(boundaryKey,
                     size_t(view.grid.Width()) * view.grid.Height() * sizeof(float), hit, generate) : generate();
                 if (hit) PROFILE_RENDER_COUNT(ContourBoundaryHit, 1);
@@ -1627,8 +1756,6 @@ void Rasterizer::RasterizeContour(int xsub, int ysub)
                 field = std::make_shared<KfxPaint::ContourField>();
                 field->width = w;
                 field->pixels.resize(count);
-                field->left = outer.grid.left;
-                field->top = outer.grid.top;
                 PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 2);
                 PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(KfxPaint::ContourField) + count * sizeof(KfxPaint::ContourField::Pixel));
             }
@@ -1659,8 +1786,6 @@ void Rasterizer::RasterizeContour(int xsub, int ysub)
             sizeof(KfxPaint::ContourField::Pixel), hit, build) : build();
         if (hit) PROFILE_RENDER_COUNT(ContourFieldHit, 1);
         else PROFILE_RENDER_COUNT(ContourFieldMiss, 1);
-        m_contourX = requested.left - m_contourField->left;
-        m_contourY = requested.top - m_contourField->top;
     }
     catch (const std::bad_alloc&)
     {
@@ -2018,8 +2143,8 @@ class COverlayKfxPaint : public COverlayGetter
                 u = KfxPaint::Unit(double(gradient.xoffset + x) / gradient.width);
                 v = KfxPaint::Unit(1.0 - double(y) / gradient.height);
             }
-            const auto contour = draw.contour ? draw.contour->At(draw.contourX + gradient.xoffset + x,
-                draw.contourY + gradient.yoffset + draw.info.h - 1 - y) : KfxPaint::ContourSample{};
+            const auto contour = draw.contour ? draw.contour->At(gradient.xoffset + x,
+                gradient.yoffset + draw.info.h - 1 - y) : KfxPaint::ContourSample{};
             if (rgb.Active()) color = rgb.At(px, py, u, v, contour);
             if (alpha.Active())
                 opacity = ((255 - alpha.At(px, py, u, v, contour)) * (255 - gradient.fadalpha) + 127) / 255;
@@ -2433,12 +2558,7 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int x
     draw.gradient.yoffset = yo;
     draw.gradient.clipDiff = (std::max)(0, yBeforeClip + mOverlayHeight - int(clipRect.bottom));
     draw.colorType = typ;
-    if (mod_grad.paint && (typ == 2 || typ == 3))
-    {
-        draw.contour = m_contourField;
-        draw.contourX = m_contourX;
-        draw.contourY = m_contourY;
-    }
+    if (mod_grad.paint && (typ == 2 || typ == 3)) draw.contour = m_contourField;
     if (boundary) draw.boundary = *boundary;
     draw.reversePaint = reversePaint && mod_grad.paint;
     if (mod_grad.paint)

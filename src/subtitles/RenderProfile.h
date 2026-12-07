@@ -46,6 +46,8 @@ enum class RenderStage {
     ContourBoundaryMiss,
     ContourAllocatedBuffers,
     ContourAllocatedBytes,
+    ContourTraceHit,
+    ContourTraceMiss,
     Count
 };
 
@@ -59,7 +61,7 @@ constexpr const char* RenderStageNames[] = {
     "contour_allocation", "contour_coverage", "contour_crossings", "contour_horizontal",
     "contour_vertical", "contour_boundary", "contour_field", "contour_composite",
     "contour_field_hit", "contour_field_miss", "contour_boundary_hit", "contour_boundary_miss",
-    "contour_allocated_buffers", "contour_allocated_bytes"
+    "contour_allocated_buffers", "contour_allocated_bytes", "contour_trace_hit", "contour_trace_miss"
 };
 static_assert(sizeof(RenderStageNames) / sizeof(*RenderStageNames) == static_cast<unsigned>(RenderStage::Count),
     "Missing render stage name");
