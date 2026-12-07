@@ -78,6 +78,7 @@ struct ContourField
 {
     struct Pixel { std::uint16_t depth, thickness; };
     int width;
+    int left = 0, top = 0;
     std::vector<Pixel> pixels;
 
     ContourSample At(int x, int y) const

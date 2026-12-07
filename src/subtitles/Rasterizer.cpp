@@ -27,6 +27,9 @@
 #include <new>
 #include <vector>
 #include <algorithm>
+#include <iterator>
+#include <list>
+#include <mutex>
 #include "Rasterizer.h"
 #include "SeparableFilter.h"
 #include "RoundOutline.h"
@@ -46,6 +49,49 @@ static thread_local OverlayDrawList* activeOverlayDraws = nullptr;
 
 #ifdef _VSMOD
 static thread_local const OverlayPaintScope* activeKfxPaint = nullptr;
+static thread_local ContourGeometryCache* activeContourCache = nullptr;
+
+namespace
+{
+using ContourSpans = std::vector<std::pair<unsigned __int64, unsigned __int64>>;
+
+int SpanX(uint64_t point) { return int(point & 0xffffffff) - 0x40000000; }
+int SpanY(uint64_t point) { return int(point >> 32) - 0x40000000; }
+
+uint64_t MixContourKey(uint64_t hash, uint64_t next) { return (hash ^ next) * 1099511628211ull; }
+
+struct BoundaryGeometry
+{
+    ContourSpans spans;
+    CRect support{0, 0, 0, 0}; // Half-open span coordinates, in eighth pixels.
+    uint64_t hash;
+
+    explicit BoundaryGeometry(ContourSpans data) : spans(std::move(data)), hash(spans.size())
+    {
+        if (spans.empty()) return;
+        support.SetRect(INT_MAX, SpanY(spans.front().first), INT_MIN, SpanY(spans.back().first) + 1);
+        for (const auto& span : spans)
+        {
+            support.left = (std::min)(support.left, LONG(SpanX(span.first)));
+            support.right = (std::max)(support.right, LONG(SpanX(span.second)));
+            hash = MixContourKey(MixContourKey(hash, span.first), span.second);
+        }
+    }
+};
+}
+
+struct Rasterizer::ContourShapes
+{
+    std::shared_ptr<const BoundaryGeometry> inner, outer;
+    int innerX = 0, innerY = 0, outerX = 0, outerY = 0;
+};
+
+ContourCacheScope::ContourCacheScope(ContourGeometryCache& cache) : previous(activeContourCache)
+{
+    activeContourCache = &cache;
+}
+
+ContourCacheScope::~ContourCacheScope() { activeContourCache = previous; }
 
 OverlayPaintScope::OverlayPaintScope(KfxPaint::Fade fade, double sx, double sy)
     : previous(activeKfxPaint), fade(fade), scaleX(std::abs(sx)), scaleY(std::abs(sy))
@@ -1130,6 +1176,7 @@ bool Rasterizer::CreateOutlineRings(const std::vector<OutlineTarget>& layers, Ra
 {
     const tSpanBuffer* inner = &mOutline;
     tSpanBuffer previous;
+    std::shared_ptr<const BoundaryGeometry> priorBoundary;
     auto initMask = [this](Rasterizer& target) {
         target.mWidth = mWidth;
         target.mHeight = mHeight;
@@ -1147,12 +1194,14 @@ bool Rasterizer::CreateOutlineRings(const std::vector<OutlineTarget>& layers, Ra
         if (layer.contour)
         {
             auto shapes = std::make_unique<ContourShapes>();
-            shapes->inner = *inner;
-            shapes->outer = mWideOutline;
+            shapes->inner = priorBoundary ? std::move(priorBoundary) : std::make_shared<BoundaryGeometry>(*inner);
+            shapes->outer = std::make_shared<BoundaryGeometry>(mWideOutline);
+            priorBoundary = shapes->outer;
             shapes->innerX = shapes->outerX = mPathOffsetX;
             shapes->innerY = shapes->outerY = mPathOffsetY;
             layer.mask->m_contourShapes = std::move(shapes);
         }
+        else priorBoundary.reset();
         mWideOutline.swap(previous);
         inner = &previous;
     }
@@ -1175,13 +1224,19 @@ void Rasterizer::PrepareBoxContour(size_t split)
         !inner.CopyPath(mpPathPoints + split, mpPathTypes + split, mPathPoints - split) || !inner.ScanConvert())
         return;
     auto shapes = std::make_unique<ContourShapes>();
-    shapes->inner = std::move(inner.mOutline);
-    shapes->outer = std::move(outer.mOutline);
+    shapes->inner = std::make_shared<BoundaryGeometry>(std::move(inner.mOutline));
+    shapes->outer = std::make_shared<BoundaryGeometry>(std::move(outer.mOutline));
     shapes->innerX = inner.mPathOffsetX;
     shapes->innerY = inner.mPathOffsetY;
     shapes->outerX = outer.mPathOffsetX;
     shapes->outerY = outer.mPathOffsetY;
     m_contourShapes = std::move(shapes);
+}
+
+void Rasterizer::UsePrimaryContour(bool active)
+{
+    m_contourShapes.reset();
+    m_primaryContour = active;
 }
 
 namespace
@@ -1242,108 +1297,377 @@ void ContourDistances(float* distance, ptrdiff_t stride, int length, BoundarySit
         distance[i * stride] = delta * delta + sites[active].height;
     }
 }
+
+struct BoundaryView
+{
+    std::shared_ptr<const BoundaryGeometry> geometry;
+    CRect grid;
+    int phaseX, phaseY;
+
+    static BoundaryView Make(std::shared_ptr<const BoundaryGeometry> shape, int x, int y, int width, int height)
+    {
+        const int left = -(x >> 3), top = -(y >> 3);
+        return {std::move(shape), CRect(left, top, left + width, top + height), x & 7, y & 7};
+    }
+
+    bool ContainsCoverage() const
+    {
+        const auto& region = geometry->support;
+        return ((region.left + phaseX) >> 3) >= grid.left && ((region.top + phaseY) >> 3) >= grid.top &&
+            ((region.right + phaseX - 1) >> 3) < grid.right && ((region.bottom + phaseY - 1) >> 3) < grid.bottom;
+    }
+};
+
+bool ContainsGrid(const CRect& outer, const CRect& inner)
+{
+    return outer.left <= inner.left && outer.top <= inner.top && outer.right >= inner.right && outer.bottom >= inner.bottom;
 }
+
+bool FitsContourGrid(const CRect& grid)
+{
+    return grid.Width() > 0 && grid.Height() > 0 && grid.Width() <= (16 * 1024 * 1024) / grid.Height();
+}
+
+struct ContourKey
+{
+    std::shared_ptr<const BoundaryGeometry> first, second;
+    CRect grid;
+    int phase, otherPhase = 0, dx = 0, dy = 0;
+    bool cropped = false;
+
+    uint64_t Hash() const
+    {
+        auto result = MixContourKey(first->hash, second ? second->hash : 0);
+        result = MixContourKey(result, phase | (otherPhase << 6));
+        return MixContourKey(MixContourKey(result, uint32_t(dx)), uint32_t(dy));
+    }
+
+    bool Matches(const ContourKey& other) const
+    {
+        if (phase != other.phase || otherPhase != other.otherPhase || dx != other.dx || dy != other.dy ||
+            cropped != other.cropped || grid.left != other.grid.left || grid.top != other.grid.top ||
+            (cropped ? grid != other.grid : !ContainsGrid(grid, other.grid))) return false;
+        const auto same = [](const std::shared_ptr<const BoundaryGeometry>& a,
+                             const std::shared_ptr<const BoundaryGeometry>& b) {
+            return a == b || (a && b && a->hash == b->hash && a->spans == b->spans);
+        };
+        return same(first, other.first) && same(second, other.second);
+    }
+
+    size_t RetainedGeometryBytes() const
+    {
+        return first->spans.capacity() * sizeof(ContourSpans::value_type) +
+            (second ? second->spans.capacity() * sizeof(ContourSpans::value_type) : 0);
+    }
+};
+
+// Shard lookups and keep distance transforms outside the shard lock. A
+// pending entry has its own lock so simultaneous requests build it once.
+template<class Value, size_t Budget>
+class ContourStore
+{
+    struct Entry
+    {
+        ContourKey key;
+        size_t bytes;
+        std::mutex mutex;
+        std::shared_ptr<const Value> value;
+        Entry(ContourKey input, size_t cost) : key(std::move(input)), bytes(cost) {}
+    };
+    struct Shard
+    {
+        std::mutex mutex;
+        std::list<std::shared_ptr<Entry>> entries;
+        size_t bytes = 0;
+    };
+    std::array<Shard, 8> shards;
+
+public:
+    template<class Build>
+    std::shared_ptr<const Value> Get(ContourKey key, size_t bytes, bool& hit, Build build)
+    {
+        constexpr size_t capacity = Budget / 8;
+        const auto hash = key.Hash();
+        auto& shard = shards[(hash ^ (hash >> 29)) % shards.size()];
+        const size_t charge = bytes + sizeof(Entry) + key.RetainedGeometryBytes();
+        std::shared_ptr<Entry> entry;
+        if (charge <= capacity)
+        {
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            const auto match = std::find_if(shard.entries.begin(), shard.entries.end(),
+                [&](const std::shared_ptr<Entry>& item) { return item->key.Matches(key); });
+            if (match != shard.entries.end())
+            {
+                entry = *match;
+                shard.entries.splice(shard.entries.begin(), shard.entries, match);
+            }
+            else
+            {
+                while (shard.bytes + charge > capacity)
+                {
+                    auto victim = std::find_if(shard.entries.rbegin(), shard.entries.rend(),
+                        [](const std::shared_ptr<Entry>& item) { return item.use_count() == 1; });
+                    if (victim == shard.entries.rend()) break;
+                    shard.bytes -= (*victim)->bytes;
+                    shard.entries.erase(std::prev(victim.base()));
+                }
+                if (shard.bytes + charge <= capacity)
+                {
+                    entry = std::make_shared<Entry>(key, charge);
+                    shard.entries.push_front(entry);
+                    shard.bytes += charge;
+                    PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 2);
+                    PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(Entry) + sizeof(std::shared_ptr<Entry>) + 2 * sizeof(void*));
+                }
+            }
+        }
+        if (!entry)
+        {
+            hit = false;
+            return build();
+        }
+        std::lock_guard<std::mutex> once(entry->mutex);
+        hit = entry->value != nullptr;
+        if (!hit) entry->value = build();
+        return entry->value;
+    }
+};
+
+struct DistanceField
+{
+    CRect grid;
+    std::unique_ptr<float[]> samples;
+};
+
+struct ContourScratch
+{
+    std::vector<BYTE> coverage, transposedCoverage;
+    std::vector<float> lines, transposed;
+    std::vector<BoundarySite> sites;
+};
+
+template<class T>
+void ResizeContourBuffer(std::vector<T>& buffer, size_t size)
+{
+    if (buffer.capacity() < size)
+    {
+        PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 1);
+        PROFILE_RENDER_COUNT(ContourAllocatedBytes, size * sizeof(T));
+    }
+    buffer.resize(size);
+}
+
+template<class T>
+void TransposeContour(const T* input, T* output, int width, int height)
+{
+    constexpr int tile = 16;
+    for (int top = 0; top < height; top += tile)
+        for (int left = 0; left < width; left += tile)
+            for (int y = top; y < (std::min)(top + tile, height); ++y)
+                for (int x = left; x < (std::min)(left + tile, width); ++x)
+                    output[size_t(x) * height + y] = input[size_t(y) * width + x];
+}
+
+std::shared_ptr<const DistanceField> BuildDistanceField(const BoundaryView& view)
+{
+    PROFILE_RENDER_STAGE(ContourBoundary);
+    PROFILE_RENDER_COUNT(ContourBoundaryMiss, 1);
+    const int width = view.grid.Width(), height = view.grid.Height();
+    const size_t count = size_t(width) * height;
+    // An unusually large drawing should not leave a large scratch allocation
+    // attached to a worker for the rest of its renderer's lifetime.
+    static thread_local ContourScratch retained;
+    ContourScratch temporary;
+    auto& scratch = count <= 512 * 1024 ? retained : temporary;
+    const auto result = std::make_shared<DistanceField>();
+    result->grid = view.grid;
+    {
+        PROFILE_RENDER_STAGE(ContourAllocation);
+        ResizeContourBuffer(scratch.coverage, count);
+        ResizeContourBuffer(scratch.transposedCoverage, count);
+        ResizeContourBuffer(scratch.lines, count);
+        ResizeContourBuffer(scratch.transposed, count);
+        ResizeContourBuffer(scratch.sites, (std::max)(width, height));
+        result->samples.reset(new float[count]);
+        PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 2);
+        PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(DistanceField) + count * sizeof(float));
+    }
+    auto* coverage = scratch.coverage.data();
+    {
+        PROFILE_RENDER_STAGE(ContourCoverage);
+        std::fill_n(coverage, count, BYTE(0));
+        const int startX = view.phaseX - view.grid.left * 8;
+        const int startY = view.phaseY - view.grid.top * 8;
+        for (const auto& span : view.geometry->spans)
+        {
+            const int y = (SpanY(span.first) + startY) >> 3;
+            if (y < 0 || y >= height) continue;
+            const int left = (std::max)(0, SpanX(span.first) + startX);
+            const int right = (std::min)(width * 8, SpanX(span.second) + startX);
+            if (right <= left) continue;
+            auto* row = coverage + size_t(y) * width;
+            const int first = left >> 3, last = (right - 1) >> 3;
+            if (first == last)
+                row[first] += BYTE(right - left);
+            else
+            {
+                row[first] += BYTE(8 - (left & 7));
+                for (int x = first + 1; x < last; ++x) row[x] += 8;
+                row[last] += BYTE(((right - 1) & 7) + 1);
+            }
+        }
+    }
+    auto* lines = scratch.lines.data();
+    auto* transposed = scratch.transposed.data();
+    auto* output = result->samples.get();
+    {
+        PROFILE_RENDER_STAGE(ContourCrossings);
+        TransposeContour(coverage, scratch.transposedCoverage.data(), width, height);
+        for (int y = 0; y < height; ++y)
+            ContourCrossings(coverage + size_t(y) * width, 1, width, lines + size_t(y) * width);
+        for (int x = 0; x < width; ++x)
+            ContourCrossings(scratch.transposedCoverage.data() + size_t(x) * height, 1, height, output + size_t(x) * height);
+    }
+    {
+        PROFILE_RENDER_STAGE(ContourVertical);
+        TransposeContour(lines, transposed, width, height);
+        for (int x = 0; x < width; ++x)
+            ContourDistances(transposed + size_t(x) * height, 1, height, scratch.sites.data());
+        TransposeContour(transposed, lines, height, width);
+    }
+    {
+        PROFILE_RENDER_STAGE(ContourHorizontal);
+        TransposeContour(output, transposed, height, width);
+        for (int y = 0; y < height; ++y)
+            ContourDistances(transposed + size_t(y) * width, 1, width, scratch.sites.data());
+    }
+    for (size_t i = 0; i < count; ++i)
+        output[i] = std::copysign(std::sqrt((std::min)(lines[i], transposed[i])), coverage[i] >= 32 ? -1.f : 1.f);
+    return result;
+}
+
+int Phase(const BoundaryView& view) { return view.phaseX | (view.phaseY << 3); }
+}
+
+struct ContourGeometryCache::Storage
+{
+    ContourStore<DistanceField, 16 * 1024 * 1024> distances;
+    ContourStore<KfxPaint::ContourField, 8 * 1024 * 1024> fields;
+};
+
+ContourGeometryCache::ContourGeometryCache() : storage(std::make_unique<Storage>()) {}
+ContourGeometryCache::~ContourGeometryCache() = default;
 
 void Rasterizer::RasterizeContour(int xsub, int ysub)
 {
     m_contourField.reset();
     if (!m_contourShapes && (!m_primaryContour || mWideOutline.empty())) return;
     const int width = mOverlayWidth, height = mOverlayHeight;
-    if (width <= 0 || height <= 0 || width > (16 * 1024 * 1024) / height) return;
-    const size_t size = size_t(width) * height;
+    if (!FitsContourGrid(CRect(0, 0, width, height))) return;
+
     try
     {
-        PROFILE_RENDER_COUNT(ContourFieldMiss, 1);
-        std::vector<BYTE> coverage;
-        std::vector<float> inside, outside, vertical;
-        std::vector<BoundarySite> sites;
+        if (!m_contourShapes)
         {
-            PROFILE_RENDER_STAGE(ContourAllocation);
-            coverage.resize(size);
-            inside.resize(size);
-            outside.resize(size);
-            vertical.resize(size);
-            sites.resize((std::max)(width, height));
-            PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 5);
-            PROFILE_RENDER_COUNT(ContourAllocatedBytes, size * (sizeof(BYTE) + 3 * sizeof(float)) + sites.size() * sizeof(BoundarySite));
+            auto shapes = std::make_unique<ContourShapes>();
+            shapes->inner = std::make_shared<BoundaryGeometry>(mOutline);
+            shapes->outer = std::make_shared<BoundaryGeometry>(mWideOutline);
+            shapes->innerX = shapes->outerX = mPathOffsetX;
+            shapes->innerY = shapes->outerY = mPathOffsetY;
+            m_contourShapes = std::move(shapes);
         }
-        const auto build = [&](const tSpanBuffer& spans, int moveX, int moveY, std::vector<float>& distance) {
-            PROFILE_RENDER_STAGE(ContourBoundary);
-            PROFILE_RENDER_COUNT(ContourBoundaryMiss, 1);
+        const auto& shapes = *m_contourShapes;
+        auto inner = BoundaryView::Make(shapes.inner, xsub + shapes.innerX - mPathOffsetX,
+            ysub + shapes.innerY - mPathOffsetY, width, height);
+        auto outer = BoundaryView::Make(shapes.outer, xsub + shapes.outerX - mPathOffsetX,
+            ysub + shapes.outerY - mPathOffsetY, width, height);
+        const bool cropped = !inner.ContainsCoverage() || !outer.ContainsCoverage();
+        const CRect requested = outer.grid;
+        const int dx = inner.grid.left - outer.grid.left, dy = inner.grid.top - outer.grid.top;
+        if (!cropped)
+        {
+            // Snap only the temporary storage extent. The phases and the
+            // overlay-to-field translation remain at the original precision.
+            auto grid = requested;
+            grid.SetRect((grid.left >> 3) * 8, (grid.top >> 3) * 8,
+                ((grid.right + 7) >> 3) * 8, ((grid.bottom + 7) >> 3) * 8);
+            if (FitsContourGrid(grid))
             {
-            PROFILE_RENDER_STAGE(ContourCoverage);
-            std::fill(coverage.begin(), coverage.end(), BYTE(0));
-            for (const auto& span : spans)
-            {
-                const int y = (int(span.first >> 32) - 0x40000000 + ysub + moveY) >> 3;
-                if (y < 0 || y >= height) continue;
-                const int left = (std::max)(0, int(span.first & 0xffffffff) - 0x40000000 + xsub + moveX);
-                const int right = (std::min)(width * 8, int(span.second & 0xffffffff) - 0x40000000 + xsub + moveX);
-                for (int x = left; x < right;)
+                outer.grid = grid;
+                inner.grid = grid + CPoint(dx, dy);
+            }
+        }
+        const ContourKey key{outer.geometry, inner.geometry, outer.grid, Phase(outer), Phase(inner), dx, dy, cropped};
+        auto* cache = activeContourCache ? activeContourCache->storage.get() : nullptr;
+        const auto build = [&] {
+            const auto distances = [&](BoundaryView view) {
+                const bool clipped = !view.ContainsCoverage();
+                if (!clipped)
                 {
-                    const int next = (std::min)(right, (x | 7) + 1);
-                    coverage[size_t(y) * width + (x >> 3)] += BYTE(next - x);
-                    x = next;
+                    auto common = view.grid;
+                    common.left = (common.left >> 5) * 32;
+                    common.top = (common.top >> 5) * 32;
+                    if (FitsContourGrid(common)) view.grid = common;
+                }
+                const ContourKey boundaryKey{view.geometry, {}, view.grid, Phase(view), 0, 0, 0, clipped};
+                bool hit = false;
+                const auto generate = [&] { return BuildDistanceField(view); };
+                auto field = cache ? cache->distances.Get(boundaryKey,
+                    size_t(view.grid.Width()) * view.grid.Height() * sizeof(float), hit, generate) : generate();
+                if (hit) PROFILE_RENDER_COUNT(ContourBoundaryHit, 1);
+                return field;
+            };
+            const auto outside = distances(outer);
+            const auto inside = distances(inner);
+            std::shared_ptr<KfxPaint::ContourField> field;
+            const int w = outer.grid.Width(), h = outer.grid.Height();
+            const size_t count = size_t(w) * h;
+            {
+                PROFILE_RENDER_STAGE(ContourAllocation);
+                field = std::make_shared<KfxPaint::ContourField>();
+                field->width = w;
+                field->pixels.resize(count);
+                field->left = outer.grid.left;
+                field->top = outer.grid.top;
+                PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 2);
+                PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(KfxPaint::ContourField) + count * sizeof(KfxPaint::ContourField::Pixel));
+            }
+            PROFILE_RENDER_STAGE(ContourField);
+            const auto row = [](const DistanceField& distances, CRect grid, int y) {
+                return distances.samples.get() + size_t(grid.top - distances.grid.top + y) * distances.grid.Width() +
+                    grid.left - distances.grid.left;
+            };
+            for (int y = 0; y < h; ++y)
+            {
+                const auto* i = row(*inside, inner.grid, y);
+                const auto* o = row(*outside, outer.grid, y);
+                auto* output = field->pixels.data() + size_t(y) * w;
+                for (int x = 0; x < w; ++x)
+                {
+                    const float a = i[x], b = o[x];
+                    const float thickness = std::abs(a - b);
+                    const float depth = std::signbit(a) ? 0.f : b >= 0 || !std::isfinite(a) ? 1.f :
+                        thickness > 0 && std::isfinite(thickness) ? a / thickness : .5f;
+                    output[x] = {std::uint16_t(depth * 65535 + .5f), std::uint16_t(std::isfinite(thickness) ?
+                        (std::min)(65535.f, thickness * 4 + .5f) : 4.f)};
                 }
             }
-            }
-            {
-                PROFILE_RENDER_STAGE(ContourCrossings);
-                for (int y = 0; y < height; ++y)
-                    ContourCrossings(coverage.data() + size_t(y) * width, 1, width, distance.data() + size_t(y) * width);
-                for (int x = 0; x < width; ++x)
-                    ContourCrossings(coverage.data() + x, width, height, vertical.data() + x);
-            }
-            {
-                PROFILE_RENDER_STAGE(ContourVertical);
-                for (int x = 0; x < width; ++x)
-                    ContourDistances(distance.data() + x, width, height, sites.data());
-            }
-            {
-                PROFILE_RENDER_STAGE(ContourHorizontal);
-                for (int y = 0; y < height; ++y)
-                    ContourDistances(vertical.data() + size_t(y) * width, 1, width, sites.data());
-            }
-            for (size_t i = 0; i < size; ++i)
-                distance[i] = std::copysign(std::sqrt((std::min)(distance[i], vertical[i])), coverage[i] >= 32 ? -1.f : 1.f);
+            return field;
         };
-        if (m_contourShapes)
-        {
-            const auto& shapes = *m_contourShapes;
-            build(shapes.inner, shapes.innerX - mPathOffsetX, shapes.innerY - mPathOffsetY, inside);
-            build(shapes.outer, shapes.outerX - mPathOffsetX, shapes.outerY - mPathOffsetY, outside);
-        }
-        else
-        {
-            build(mOutline, 0, 0, inside);
-            build(mWideOutline, 0, 0, outside);
-        }
-        std::shared_ptr<KfxPaint::ContourField> field;
-        {
-            PROFILE_RENDER_STAGE(ContourAllocation);
-            field = std::make_shared<KfxPaint::ContourField>();
-            field->width = width;
-            field->pixels.resize(size);
-            PROFILE_RENDER_COUNT(ContourAllocatedBuffers, 2);
-            PROFILE_RENDER_COUNT(ContourAllocatedBytes, sizeof(KfxPaint::ContourField) + size * sizeof(KfxPaint::ContourField::Pixel));
-        }
-        PROFILE_RENDER_STAGE(ContourField);
-        for (size_t i = 0; i < size; ++i)
-        {
-            const float a = inside[i], b = outside[i];
-            const float thickness = std::abs(a - b);
-            const float depth = std::signbit(a) ? 0.f : b >= 0 || !std::isfinite(a) ? 1.f :
-                thickness > 0 && std::isfinite(thickness) ? a / thickness : .5f;
-            field->pixels[i] = {std::uint16_t(depth * 65535 + .5f), std::uint16_t(std::isfinite(thickness) ?
-                (std::min)(65535.f, thickness * 4 + .5f) : 4.f)};
-        }
-        m_contourField = std::move(field);
+        bool hit = false;
+        m_contourField = cache ? cache->fields.Get(key, size_t(outer.grid.Width()) * outer.grid.Height() *
+            sizeof(KfxPaint::ContourField::Pixel), hit, build) : build();
+        if (hit) PROFILE_RENDER_COUNT(ContourFieldHit, 1);
+        else PROFILE_RENDER_COUNT(ContourFieldMiss, 1);
+        m_contourX = requested.left - m_contourField->left;
+        m_contourY = requested.top - m_contourField->top;
     }
     catch (const std::bad_alloc&)
     {
         // Optional paint geometry falls back to the solid channel.
     }
 }
+
 #endif
 
 void Rasterizer::DeleteOutlines()
@@ -1694,8 +2018,8 @@ class COverlayKfxPaint : public COverlayGetter
                 u = KfxPaint::Unit(double(gradient.xoffset + x) / gradient.width);
                 v = KfxPaint::Unit(1.0 - double(y) / gradient.height);
             }
-            const auto contour = draw.contour ? draw.contour->At(gradient.xoffset + x,
-                gradient.yoffset + draw.info.h - 1 - y) : KfxPaint::ContourSample{};
+            const auto contour = draw.contour ? draw.contour->At(draw.contourX + gradient.xoffset + x,
+                draw.contourY + gradient.yoffset + draw.info.h - 1 - y) : KfxPaint::ContourSample{};
             if (rgb.Active()) color = rgb.At(px, py, u, v, contour);
             if (alpha.Active())
                 opacity = ((255 - alpha.At(px, py, u, v, contour)) * (255 - gradient.fadalpha) + 127) / 255;
@@ -2109,7 +2433,12 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int x
     draw.gradient.yoffset = yo;
     draw.gradient.clipDiff = (std::max)(0, yBeforeClip + mOverlayHeight - int(clipRect.bottom));
     draw.colorType = typ;
-    if (mod_grad.paint && (typ == 2 || typ == 3)) draw.contour = m_contourField;
+    if (mod_grad.paint && (typ == 2 || typ == 3))
+    {
+        draw.contour = m_contourField;
+        draw.contourX = m_contourX;
+        draw.contourY = m_contourY;
+    }
     if (boundary) draw.boundary = *boundary;
     draw.reversePaint = reversePaint && mod_grad.paint;
     if (mod_grad.paint)

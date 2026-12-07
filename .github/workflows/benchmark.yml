@@ -46,7 +46,7 @@ jobs:
           $mangetsu = '39499c79d933c3fdd30c669964d2758a7721d679'
           $baseline = '79db5609394b6f27465cd7f24ccf804f803e075e'
           if ($env:GITHUB_REF_NAME -eq 'codex/mangetsu-parity-update') {
-              $baseline = '1d08b5721c885703b02c52d179106f1596d54492'
+              $baseline = '5a77e19fba92bd012e65e1ad26e6ccf9449c24ed'
               $mangetsu = 'd1116c44d897d85ee40842b1f8b9289a29d97d87'
           }
           $inputs = @(

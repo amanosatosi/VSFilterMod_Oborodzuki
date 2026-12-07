@@ -383,6 +383,7 @@ class EventWorkerPool
 #ifdef _VSMOD
         GradientCache gradient;
         const GradientCacheScope gradientScope(gradient);
+        const ContourCacheScope contourScope(contourGeometry);
 #endif
         std::unique_ptr<TextDeviceContext> dc;
         std::unique_ptr<TextGeometryCache> geometry;
@@ -452,6 +453,7 @@ public:
     enum class Batch { Preparation, Capture, Blend };
 #ifdef _VSMOD
     GradientCache callerGradient;
+    ContourGeometryCache contourGeometry;
 #endif
 
     EventWorkerPool()
@@ -970,8 +972,11 @@ bool CWord::RasterizeNativeOutline(CPoint p)
 {
     if (!m_nativeMasks)
         return true;
-    for (const auto& ring : m_nativeMasks->rings)
+    // Prepare larger sibling domains first so a later request can reuse the
+    // shared boundary inside the field already generated for the outer ring.
+    for (auto it = m_nativeMasks->rings.rbegin(); it != m_nativeMasks->rings.rend(); ++it)
     {
+        const auto& ring = *it;
         const auto* layer = ring.layer;
         const double blur = layer && layer->blur >= 0 ? layer->blur * m_style.objectScale / 100 : -1;
         const int edge = layer && layer->edgeBlur >= 0 ? layer->edgeBlur : m_style.fBlur;
@@ -10971,6 +10976,7 @@ try
         m_eventWorkers = std::make_unique<EventWorkerPool>();
 #ifdef _VSMOD
     const GradientCacheScope gradientScope(m_eventWorkers->callerGradient);
+    const ContourCacheScope contourScope(m_eventWorkers->contourGeometry);
 #endif
     bool parallel = m_eventWorkers->CanParallelize(subs.GetCount());
 #if defined(_VSMOD) && defined(_LUA)

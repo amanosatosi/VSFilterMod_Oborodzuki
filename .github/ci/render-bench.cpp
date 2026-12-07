@@ -165,6 +165,7 @@ void measure(Render render, const Workload& workload, double setup_ms,
         if (workload.name == L"static") return 1500;
         if (workload.name == L"idle") return 0;
         if (workload.name == L"seek") return 1000 + (i * 1879 % 4000);
+        if (workload.name == L"contour-integer") return 1000 + (i % 80) * 50;
         if (iteration && workload.name != L"regression") return 1000 + i * 3999 / (count - 1);
         return 1000 + i * 20 % 4000;
     };
