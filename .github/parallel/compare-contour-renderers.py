@@ -168,6 +168,9 @@ def summarise(root, output):
             writer.writerow((*key, grouped[key][0]["sha"], *(medians[key][metric] for metric in metrics),
                              modes["numeric"] - modes["solid"], modes["contour"] - modes["numeric"], speedup, speedup / workers))
 
+    def avg(resolution, name, renderer, workers, paint="contour"):
+        return medians[resolution, name, paint, renderer, workers]["avg_ms"]
+
     report = ["# Contour renderer comparison", "", "Timings are the median of three trials per setting. The signed increment is contour minus numeric paint."]
     for resolution in (1080, 2160):
         for single in (False, True):
@@ -179,12 +182,31 @@ def summarise(root, output):
                     if name.startswith("single-") != single:
                         continue
 
-                    def avg(renderer, workers, paint="contour"):
-                        return medians[resolution, name, paint, renderer, workers]["avg_ms"]
-
-                    values = (avg(BASELINE, 1), avg("candidate", 1), avg("mangetsu", 1), avg(BASELINE, 4), avg("candidate", 4),
-                              avg("candidate", 1) - avg("candidate", 1, "numeric"), avg("mangetsu", 1) - avg("mangetsu", 1, "numeric"))
+                    before, after, rgba = (avg(resolution, name, engine, 1) for engine in (BASELINE, "candidate", "mangetsu"))
+                    values = (before, after, rgba, avg(resolution, name, BASELINE, 4), avg(resolution, name, "candidate", 4),
+                              after - avg(resolution, name, "candidate", 1, "numeric"),
+                              rgba - avg(resolution, name, "mangetsu", 1, "numeric"))
                     report.append(f"| {name} | " + " | ".join(f"{value:.3f}" for value in values) + " |")
+        report += ["", f"## {resolution}p paint controls and incremental cost, one worker", "",
+                   "| Workload | Renderer | Solid ms | Numeric ms | Contour ms | Numeric − solid | Contour − numeric |",
+                   "| --- | --- | ---: | ---: | ---: | ---: | ---: |"]
+        for group in WORKLOADS:
+            for name in group:
+                for label in (BASELINE, "candidate", "mangetsu"):
+                    solid, numeric, contour = (avg(resolution, name, label, 1, paint) for paint in CONTROLS)
+                    report.append(f"| {name} | {label} | {solid:.3f} | {numeric:.3f} | {contour:.3f} | "
+                                  f"{numeric - solid:+.3f} | {contour - numeric:+.3f} |")
+        report += ["", f"## {resolution}p single-thread efficiency and maximum tested throughput", "",
+                   "| Workload | Fastest model at one worker | Round 5 4w FPS | Optimized 4w FPS | Mangetsu FPS | Fastest tested model |",
+                   "| --- | --- | ---: | ---: | ---: | --- |"]
+        for group in WORKLOADS:
+            for name in group:
+                single = min((BASELINE, "candidate", "mangetsu"), key=lambda engine: avg(resolution, name, engine, 1))
+                fps = {engine: medians[resolution, name, "contour", engine, workers]["fps"]
+                       for engine, workers in ((BASELINE, 4), ("candidate", 4), ("mangetsu", 1))}
+                best = max(fps, key=fps.get)
+                report.append(f"| {name} | {single} | {fps[BASELINE]:.1f} | {fps['candidate']:.1f} | "
+                              f"{fps['mangetsu']:.1f} | {best} |")
     report += ["", "The CSV includes solid, numeric, and contour latency distributions, FPS, CPU time per trial, memory, and worker efficiency. ",
                "Instrumented profile data is in the profile job artifact. The cache counters use different units across engines."]
     report = "\n".join(report) + "\n"
