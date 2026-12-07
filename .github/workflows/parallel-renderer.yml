@@ -6,6 +6,10 @@ on:
         description: Run all 5,400 KFX frames at each worker count
         type: boolean
         default: true
+      contour_comparison:
+        description: Run the separate Mangetsu RGBA contour comparison
+        type: boolean
+        default: false
   push:
     branches: [feature/parallel-event-rendering, codex/kfx-paint-extensions, codex/mangetsu-extensions-round-2, codex/mangetsu-extensions-round-3, codex/mangetsu-extensions-round-4, codex/mangetsu-parity-update, astra/extra-optimization-JustInCase]
     paths: ['src/**', '.github/parallel/**', '.github/workflows/parallel-renderer.yml']
@@ -22,7 +26,11 @@ env:
   KFX_ROUND4: "${{ github.ref_name == 'codex/mangetsu-extensions-round-4' || github.ref_name == 'codex/mangetsu-parity-update' || github.ref_name == 'astra/extra-optimization-JustInCase' }}"
   KFX_ROUND3: "${{ github.ref_name == 'codex/mangetsu-extensions-round-3' || github.ref_name == 'codex/mangetsu-extensions-round-4' || github.ref_name == 'codex/mangetsu-parity-update' || github.ref_name == 'astra/extra-optimization-JustInCase' }}"
 jobs:
+  contour-comparison:
+    if: github.event_name == 'workflow_dispatch' && inputs.contour_comparison
+    uses: ./.github/workflows/contour-engine-comparison.yml
   build:
+    if: github.event_name != 'workflow_dispatch' || !inputs.contour_comparison
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -58,6 +66,7 @@ jobs:
             hosts/
           if-no-files-found: error
   build-mangetsu:
+    if: github.event_name != 'workflow_dispatch' || !inputs.contour_comparison
     name: Build pinned Mangetsu for shared metadata and KFX paint tests
     runs-on: windows-2022
     timeout-minutes: 40

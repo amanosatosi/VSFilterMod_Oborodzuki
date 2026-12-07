@@ -129,6 +129,11 @@ def collect(args):
                     rows.append(dict(data, workload=name, paint=paint, renderer=renderer, workers=workers,
                                      resolution=args.resolution, trial=trial + 1, sha=revision, fixture_sha256=digest))
                     print(f"{args.resolution}p {name}/{paint} {renderer} {workers}w trial {trial+1}: {data['avg_ms']:.3f} ms", flush=True)
+                    if args.profile:
+                        for stage in data["profile"]:
+                            if stage["name"].startswith(("contour_", "rgba_")) and (stage["ns"] or stage["calls"]):
+                                print(f"  {stage['name']} {stage['ns'] / (1e6 * data['frames']):.4f} ms/frame "
+                                      f"({stage['calls']} calls in {data['frames']} frames)", flush=True)
             output = "profile-results.json" if args.profile else "comparison-trials.json"
             (args.output / output).write_text(json.dumps(rows, indent=2), encoding="utf-8")
         if not args.profile:
