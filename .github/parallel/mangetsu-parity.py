@@ -91,7 +91,7 @@ def contours(render):
     alpha = base + r"\3c&HFFFFFF&\3gra(iso,&H00&,&HFF&)"
     frame = render(script(alpha), [0])[0]
     assert rgb(frame, 96, 150)[0] > rgb(frame, 84, 150)[0]
-    inherited = event(r"\3grd(iso,bad,&HFFFFFF&)\3grd(iso,$white,$black)\3grd(osi,$white,$black)",
+    inherited = event(r"\3grd(iso,bad-value,&HFFFFFF&)\3grd(iso,$white,$black)\3grd(osi,$white,$black)",
                       "", actor="", effect="OBRS")
     assert render(script(base, metadata=inherited), [0]) == render(script(base + r"\3grd(iso,$white,$black)"), [0])
     paint = DRAW + r"\1grd(0,$white,$black)"
