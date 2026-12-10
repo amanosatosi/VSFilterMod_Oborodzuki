@@ -158,6 +158,9 @@ jobs:
       - name: Compare shared Actor Colorcoding through CSRI and Mangetsu
         if: github.ref_name == 'astra/extra-optimization-JustInCase' || github.ref_name == 'codex/mangetsu-parity-update'
         run: python .github/parallel/actor-colorcoding.py
+      - name: Compare drawing and decoration semantics through CSRI and Mangetsu RGBA
+        if: github.ref_name == 'codex/mangetsu-parity-update'
+        run: python .github/parallel/modern-render-check.py renderer/renderer.dll mangetsu-paint/renderer.dll
       - name: Compare KFX paint pixels, seeks and worker budgets
         if: github.ref_name != 'feature/parallel-event-rendering'
         run: python .github/parallel/paint-check.py

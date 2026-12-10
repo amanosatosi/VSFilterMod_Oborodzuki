@@ -1,5 +1,7 @@
 """Render vector and decoration fixtures through CSRI, including fresh and sought instances."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import ctypes as c
 import os
 from pathlib import Path
 import runpy
@@ -7,7 +9,7 @@ import sys
 
 
 shared = runpy.run_path(".github/parallel/gradient-slide-direction.py")
-CSRI, HEADER, rgb, script = (shared[name] for name in ("CSRI", "HEADER", "rgb", "script"))
+CSRI, HEADER, W, H, rgb, script = (shared[name] for name in ("CSRI", "HEADER", "W", "H", "rgb", "script"))
 TIMES = (0, 175, 500, 1000, 500, 175, 0)
 RED, GREEN, BLUE, BLACK = (255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 0, 0)
 DRAW = r"\an7\pos(100,80)\bord0\shad0\c&H0000FF&\draw1"
@@ -48,8 +50,11 @@ def drawing(render):
         assert rgb(a, 200, 110) != rgb(a, 200, 170)
 
     legacy = DRAW.replace(r"\draw1", r"\p1")
-    mixed = RECT + r"{\p1\c&HFF0000&}" + RECT + r"{\p0}A"
-    assert render(script(DRAW, mixed), [0]) != render(script(legacy, mixed), [0])
+    mixed = RECT + r"{\p1\fshp80\c&HFF0000&}" + RECT + r"{\p0\fshp0}A"
+    current = render(script(DRAW, mixed), [0])[0]
+    ordinary = render(script(legacy, mixed), [0])[0]
+    assert rgb(current, 260, 120) == RED and rgb(ordinary, 260, 120) == BLUE
+    assert rgb(current, 340, 120) == rgb(ordinary, 340, 120) == BLUE
 
 
 def decoration(render):
@@ -87,6 +92,68 @@ def combined():
         for n in range(8))).encode("utf-8-sig")
 
 
+def rgba_frames(dll_path, data, times):
+    dll = c.CDLL(str(dll_path.resolve()))
+
+    def api(name, result, *args):
+        function = getattr(dll, "ass_" + name)
+        function.restype, function.argtypes = result, args
+        return function
+
+    p, i = c.c_void_p, c.c_int
+    with ExitStack() as stack:
+        library = api("library_init", p)()
+        assert library
+        stack.callback(api("library_done", None, p), library)
+        renderer = api("renderer_init", p, p)(library)
+        assert renderer
+        stack.callback(api("renderer_done", None, p), renderer)
+        track = api("read_memory", p, p, c.c_char_p, c.c_size_t, c.c_char_p)(library, data, len(data), None)
+        assert track
+        stack.callback(api("free_track", None, p), track)
+        api("set_frame_size", None, p, i, i)(renderer, W, H)
+        api("set_storage_size", None, p, i, i)(renderer, W, H)
+        directwrite = 4
+        api("set_fonts", None, p, c.c_char_p, c.c_char_p, i, c.c_char_p, i)(renderer, None, b"Arial", directwrite, None, 1)
+        render = api("render_frame_rgba", p, p, p, c.c_longlong, p)
+        composite = api("composite_images_bgra", i, p, p, i, i, c.c_ssize_t)
+        free_images = api("free_images_rgba", None, p)
+        rendered = []
+        for ms in times:
+            pixels = c.create_string_buffer(W * H * 4)
+            images = render(renderer, track, ms, None)
+            if images:
+                try:
+                    assert composite(images, pixels, W, H, W * 4) == 0
+                finally:
+                    free_images(images)
+            rendered.append(pixels.raw)
+        return rendered
+
+
+def cross_renderer(oborodzuki, mangetsu):
+    samples = (
+        (script(DRAW, RECT + r"{\c&HFF0000&}m 45 25 l 155 25 155 75 45 75"),
+         ((120, 100, RED), (200, 130, BLUE), (320, 130, BLACK))),
+        (script(DRAW + r"\bord5\3c&H00FF00&", RECT + " hm 45 25 hl 155 25 155 75 45 75"),
+         ((120, 100, RED), (146, 130, GREEN), (200, 130, BLACK))),
+        (script(DRAW + r"\bord5\3c&H00FF00&\shad4\blur1", RECT + " km 45 25 kl 155 25 155 75 45 75"),
+         ((120, 100, RED), (146, 130, BLACK), (200, 130, BLACK))),
+    )
+    for engine in (oborodzuki, mangetsu):
+        for data, probes in samples:
+            frame = engine(data, (0,))[0]
+            for x, y, expected in probes:
+                actual = rgb(frame, x, y)
+                assert max(abs(a - b) for a, b in zip(actual, expected)) <= 2, (x, y, actual, expected)
+        tags = r"\an7\pos(75,50)\fs52\bord0\shad0\1a&HFF&\u1\ut8\uc&H00FF00&\ua&H00&"
+        normal = engine(script(tags, r"MMMMMM\NMM"), (0,))[0]
+        extended = engine(script(tags + r"\ule1", r"MMMMMM\NMM"), (0,))[0]
+        footprint = lambda pixels: sum(byte > 200 for byte in pixels[1::4])
+        assert footprint(normal) > 0 and footprint(extended) > 1.25 * footprint(normal)
+    print("CSRI and Mangetsu RGBA agree on interior vector pixels and multiline band extension")
+
+
 def main(path):
     render = CSRI(path).frames
     drawing(render)
@@ -107,4 +174,9 @@ def main(path):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    candidate = Path(sys.argv[1])
+    if len(sys.argv) == 3:
+        reference = Path(sys.argv[2])
+        cross_renderer(CSRI(candidate).frames, lambda data, times: rgba_frames(reference, data, times))
+    else:
+        main(candidate)
