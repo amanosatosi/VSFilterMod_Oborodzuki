@@ -64,3 +64,45 @@ Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\u1}Name\NDepartment
 The standalone geometry regression passed as a 32-bit and 64-bit Windows executable. The x64 CSRI suite passed using the workflow-built DLL, including overlapping component order, backward seeks, concurrent instances and exact output at 1, 2, 4, 6 and 8 workers. Representative interior vector pixels and multiline extension also matched the semantic checks through Mangetsu's direct RGBA API. The Windows workflow builds the native renderer and runs the sanitizer checks.
 
 The parallel workflow runs the exact pre-change and candidate DLLs on the same runner. Its 5,400-frame KFX comparison and ordinary drawing, decoration and existing contour controls check for pixel mismatches. The dedicated benchmark records mean, median, P95, P99, FPS, peak working set, and worker scaling for three alternating trials. It runs dedicated drawing, decoration and combined workloads at 1080p and 4K. Workloads using the new syntax have candidate measurements because the baseline cannot render them. [Windows renderer workflow](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/workflows/c-cpp.yml) · [Parallel renderer workflow](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/workflows/parallel-renderer.yml)
+
+### Dedicated same-runner trials
+
+The Windows 2022 runner exposed two physical cores and four logical processors on an AMD EPYC 9V45. The table shows the median of three trials at four workers. Speedup is each revision's one-worker mean divided by its four-worker mean. Across all reported workloads and worker counts, the harness found zero sampled pixel mismatches. Shared workloads compare the exact baseline against the candidate. New workloads compare deterministic output across candidate trials and worker counts. The full artifact includes raw samples and the 1-, 2- and 4-worker tables. [Run and results](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48615620314/artifacts/16444120038)
+
+| Workload | Output | Revision | Mean ms | Median ms | P95 ms | P99 ms | FPS | Peak MiB | Speedup | Mismatches |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Round 5 contour stress | 1080p | Baseline | 61.642 | 61.216 | 86.751 | 91.346 | 16.2 | 113.4 | 2.62× | 0 |
+| Round 5 contour stress | 1080p | Candidate | 61.699 | 59.229 | 87.459 | 91.287 | 16.2 | 114.7 | 2.63× | 0 |
+| Legacy drawing | 1080p | Baseline | 0.261 | 0.258 | 0.283 | 0.303 | 3,834.2 | 26.2 | 1.55× | 0 |
+| Legacy drawing | 1080p | Candidate | 0.247 | 0.246 | 0.277 | 0.291 | 4,044.1 | 26.1 | 1.52× | 0 |
+| Legacy drawing | 4K | Baseline | 0.785 | 0.775 | 0.864 | 0.906 | 1,273.2 | 76.4 | 2.15× | 0 |
+| Legacy drawing | 4K | Candidate | 0.739 | 0.729 | 0.790 | 0.836 | 1,352.9 | 76.3 | 2.09× | 0 |
+| Ordinary decorations | 1080p | Baseline | 0.171 | 0.168 | 0.186 | 0.202 | 5,852.9 | 27.3 | 1.28× | 0 |
+| Ordinary decorations | 1080p | Candidate | 0.167 | 0.164 | 0.176 | 0.201 | 6,001.6 | 27.4 | 1.29× | 0 |
+| Ordinary decorations | 4K | Baseline | 0.458 | 0.455 | 0.494 | 0.526 | 2,181.8 | 77.9 | 1.78× | 0 |
+| Ordinary decorations | 4K | Candidate | 0.452 | 0.449 | 0.491 | 0.517 | 2,213.7 | 77.9 | 1.75× | 0 |
+| Modern drawing | 1080p | Candidate | 7.191 | 7.276 | 8.627 | 9.103 | 139.1 | 58.7 | 1.00× | 0 |
+| Modern drawing | 4K | Candidate | 28.357 | 28.140 | 32.851 | 34.129 | 35.3 | 108.9 | 1.01× | 0 |
+| Advanced decorations | 1080p | Candidate | 0.765 | 0.754 | 0.838 | 0.875 | 1,307.2 | 27.1 | 1.01× | 0 |
+| Advanced decorations | 4K | Candidate | 2.223 | 2.227 | 2.417 | 2.533 | 449.8 | 75.3 | 1.00× | 0 |
+| Combined 16-event stress | 1080p | Candidate | 67.330 | 67.367 | 80.713 | 87.213 | 14.9 | 144.3 | 1.96× | 0 |
+| Combined 16-event stress | 4K | Candidate | 276.965 | 271.501 | 372.781 | 387.759 | 3.6 | 373.2 | 2.49× | 0 |
+
+Absolute latencies varied across GitHub-hosted runners. The independently paired run measured Round 5 contour stress at 77.736 ms for the baseline and 76.310 ms for the candidate with four workers. Two-worker integer motion had the largest increase on the primary runner at 4.8% and increased 0.5% in the independent repeat. One-worker paint animation increased 2.8% and 1.8%. The single-event modern drawing and decoration workloads have limited event-level parallelism. The 16-event combined workload scales with worker count and remains expensive at 4K. [Independent paired results](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48614091449/artifacts/16442541760)
+
+### Full 5,400-frame KFX playback
+
+The playback comparison used the exact Round 5 baseline and renderer commit `37b76873ece67887cc698e3689b6126ab96daaa1` on an AMD EPYC 7763 runner with two physical cores and four logical processors. Timing columns average the two alternating passes at 1, 2 and 4 workers. Peak memory and worst-frame latency use the maximum of the passes. The candidate also ran one pixel-validation pass each at 6 and 8 workers. Every rendered frame matched the baseline. [Playback tables and raw frame results](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48614091449/artifacts/16443231596)
+
+| Revision | Workers | Mean ms | Median ms | P95 ms | P99 ms | Worst ms | FPS | Peak MiB | Speedup | Mismatches |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 1 | 5.087 | 4.987 | 12.305 | 15.302 | 39.483 | 196.6 | 38.9 | 1.00× | 0 |
+| Candidate | 1 | 5.076 | 5.013 | 12.279 | 15.149 | 21.108 | 197.0 | 38.6 | 1.00× | 0 |
+| Baseline | 2 | 3.377 | 3.287 | 7.531 | 9.293 | 13.691 | 296.1 | 45.2 | 1.51× | 0 |
+| Candidate | 2 | 3.318 | 3.273 | 7.473 | 9.228 | 13.926 | 301.4 | 45.8 | 1.53× | 0 |
+| Baseline | 4 | 2.914 | 2.787 | 6.381 | 8.007 | 14.600 | 343.2 | 58.8 | 1.75× | 0 |
+| Candidate | 4 | 2.863 | 2.744 | 6.310 | 7.859 | 14.179 | 349.2 | 58.2 | 1.77× | 0 |
+| Candidate | 6 | 3.025 | 2.905 | 6.667 | 8.375 | 16.695 | 330.6 | 67.6 | 1.68× | 0 |
+| Candidate | 8 | 2.708 | 2.553 | 6.104 | 7.930 | 16.468 | 369.3 | 67.9 | 1.87× | 0 |
+
+Windows x86 and x64 Release builds and CSRI loading passed. The x64 job also passed the focused pixel tests, existing parity suite and AddressSanitizer checks. [Windows builds and rendering checks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48615620401) · [Mangetsu RGBA comparisons](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48615620314)
