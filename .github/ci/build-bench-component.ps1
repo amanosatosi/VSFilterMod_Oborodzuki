@@ -1,5 +1,5 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('candidate','baseline','original','mangetsu','harness','profile')]
+    [Parameter(Mandatory)][ValidateSet('candidate','baseline','original','mangetsu','harness','profile','baseline-profile')]
     [string]$Component,
     [Parameter(Mandatory)][string]$Revision,
     [switch]$MangetsuProfile
@@ -46,7 +46,7 @@ switch ($Component) {
         cl /nologo /std:c++17 /EHsc /O2 /MT "/I$source\libass" .github\ci\render-bench.cpp "/Fe:$bundle\render-bench.exe"
     }
     default {
-        if ($Component -eq 'profile') {
+        if ($Component -in 'profile','baseline-profile') {
             $env:_CL_ = "$env:_CL_ /DOBORODZUKI_PROFILE"
         }
         $options = @('/p:PlatformToolset=v143',
@@ -54,6 +54,7 @@ switch ($Component) {
             "/p:Configuration=$configuration", '/p:Platform=x64')
         Push-Location $source
         try {
+            if ($Component -in 'profile','baseline-profile') { $options += '/t:Rebuild' }
             msbuild VSFilterMod.sln /m @options
         } finally {
             Pop-Location
@@ -75,7 +76,7 @@ if ($Component -ne 'harness' -and $actualRevision -ne $Revision) {
     configuration = $configuration
     options = $options
     vcpkg_revision = if ($Component -eq 'mangetsu') { git -C $vcpkg rev-parse HEAD } else { $null }
-    instrumented = $Component -eq 'profile' -or $MangetsuProfile.IsPresent
+    instrumented = $Component -in 'profile','baseline-profile' -or $MangetsuProfile.IsPresent
     image = $env:ImageOS
     image_version = $env:ImageVersion
     compiler_tools = $env:VCToolsVersion

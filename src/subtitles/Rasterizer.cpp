@@ -1905,6 +1905,7 @@ bool Rasterizer::Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlurX,
     // Are we doing a border?
 
     tSpanBuffer* pOutline[2] = {&mOutline, &mWideOutline};
+    const bool vectorizedCoverage = (g_cpuid.m_flags & CCpuID::sse2) != 0;
 
     for(ptrdiff_t i = countof(pOutline) - 1; i >= 0; i--)
     {
@@ -1928,14 +1929,22 @@ bool Rasterizer::Rasterize(int xsub, int ysub, int fBlur, double fGaussianBlurX,
                 else
                 {
                     *dst += ((first + 1) << 3) - x1;
+                    ++first;
                     dst += 2;
-
-                    while(++first < last)
+                    if (vectorizedCoverage && last - first >= 8)
                     {
-                        *dst += 0x08;
-                        dst += 2;
+                        // Add whole subpixel spans to exactly one channel of
+                        // the interleaved fill/border mask. Endpoints stay scalar.
+                        const auto interiorCoverage = _mm_set1_epi16(short(8 << (i * 8)));
+                        do
+                        {
+                            auto* pixels = reinterpret_cast<__m128i*>(dst - i);
+                            _mm_storeu_si128(pixels, _mm_add_epi8(_mm_loadu_si128(pixels), interiorCoverage));
+                            first += 8;
+                            dst += 16;
+                        } while (last - first >= 8);
                     }
-
+                    for (; first < last; ++first, dst += 2) *dst += 8;
                     *dst += x2 - (last << 3);
                 }
             }
@@ -2117,11 +2126,64 @@ static void BlendClippedSSE2(RasterizerNfo& info, bool body, COverlayGetter* col
     }
 }
 
+using ContourPalette = std::array<KfxPaint::Value, 65536>;
+
+static std::shared_ptr<const ContourPalette> LookupContourPalette(const KfxPaint::Paint& paint, bool alpha)
+{
+    using namespace KfxPaint;
+    if (paint.kind != Paint::Kind::Field || paint.positioned || paint.contour == ContourDirection::None ||
+        paint.stops.size() != 2 || paint.stops[0].position != 0 || paint.stops[1].position != 1)
+        return {};
+
+    struct Entry
+    {
+        std::shared_ptr<const ContourPalette> palette;
+        Value first = 0, last = 0;
+        ContourDirection direction = ContourDirection::None;
+        bool alpha = false;
+        unsigned age = 0;
+    };
+    static thread_local std::array<Entry, 4> entries;
+    static thread_local unsigned stamp;
+    const Value first = paint.stops.front().value, last = paint.stops.back().value;
+    const auto match = std::find_if(entries.begin(), entries.end(), [&](const Entry& entry) {
+        return entry.first == first && entry.last == last && entry.direction == paint.contour && entry.alpha == alpha;
+    });
+    if (match == entries.end())
+    {
+        // Admit recurring large paints on the second use. Each slot is
+        // bounded, even with animated paint and multiple renderer instances.
+        auto& entry = *std::min_element(entries.begin(), entries.end(),
+            [](const Entry& a, const Entry& b) { return a.age < b.age; });
+        entry = {nullptr, first, last, paint.contour, alpha, ++stamp};
+        return {};
+    }
+    match->age = ++stamp;
+    if (!match->palette)
+    {
+        PROFILE_RENDER_STAGE(PaintStops);
+        try
+        {
+            auto palette = std::make_shared<ContourPalette>();
+            for (unsigned depth = 0; depth < palette->size(); ++depth)
+            {
+                const ContourSample sample{depth / 65535., 0, true};
+                (*palette)[depth] = Mix(first, last, sample.At(paint.contour), alpha, true);
+            }
+            match->palette = std::move(palette);
+        }
+        catch (const std::bad_alloc&) { return {}; }
+    }
+    return match->palette;
+}
+
 // Each band makes its own sampler from immutable event paint and full bounds.
 class COverlayKfxPaint : public COverlayGetter
 {
     const OverlayDraw& draw;
     KfxPaint::Sampler samplers[2][2];
+    std::shared_ptr<const ContourPalette> palettes[2][2];
+    bool paletteOnly[2]{};
     struct DotGrid
     {
         DWORD color = 0;
@@ -2145,6 +2207,13 @@ class COverlayKfxPaint : public COverlayGetter
 
     DWORD Sample(int slice, int x, int y) const
     {
+        if (paletteOnly[slice])
+        {
+            const auto& gradient = draw.gradient;
+            const auto depth = draw.contour->PixelAt(gradient.xoffset + x,
+                gradient.yoffset + draw.info.h - 1 - y).depth;
+            return (*palettes[slice][0])[depth] | (draw.info.sw[slice * 2] & 0xff000000u);
+        }
         if (draw.boundary.Active())
         {
             const double px = draw.bounds.left + x + .5;
@@ -2176,11 +2245,18 @@ class COverlayKfxPaint : public COverlayGetter
                 u = KfxPaint::Unit(double(gradient.xoffset + x) / gradient.width);
                 v = KfxPaint::Unit(1.0 - double(y) / gradient.height);
             }
-            const auto contour = draw.contour ? draw.contour->At(gradient.xoffset + x,
-                gradient.yoffset + draw.info.h - 1 - y) : KfxPaint::ContourSample{};
-            if (rgb.Active()) color = rgb.At(px, py, u, v, contour);
+            const auto* rgbPalette = palettes[slice][0].get();
+            const auto* alphaPalette = palettes[slice][1].get();
+            const int fieldX = gradient.xoffset + x, fieldY = gradient.yoffset + draw.info.h - 1 - y;
+            const bool needsSample = (rgb.Active() && !rgbPalette) || (alpha.Active() && !alphaPalette);
+            const auto contour = draw.contour && needsSample ? draw.contour->At(fieldX, fieldY) : KfxPaint::ContourSample{};
+            const unsigned depth = rgbPalette || alphaPalette ? draw.contour->PixelAt(fieldX, fieldY).depth : 0;
+            if (rgb.Active()) color = rgbPalette ? (*rgbPalette)[depth] : rgb.At(px, py, u, v, contour);
             if (alpha.Active())
-                opacity = ((255 - alpha.At(px, py, u, v, contour)) * (255 - gradient.fadalpha) + 127) / 255;
+            {
+                const auto inverse = alphaPalette ? (*alphaPalette)[depth] : alpha.At(px, py, u, v, contour);
+                opacity = ((255 - inverse) * (255 - gradient.fadalpha) + 127) / 255;
+            }
         }
         if (dots[slice].Sample(gradient.xoffset + x, gradient.yoffset + draw.info.h - 1 - y))
             color = dots[slice].color;
@@ -2207,10 +2283,14 @@ public:
                         (std::max)(1, int(std::lround(layer.diameter * draw.paintScaleY * 8)))};
             }
         for (int slice = 0; slice < (draw.colorType ? 1 : 2); ++slice)
+        {
             for (int component = 0; component < 2; ++component)
             {
                 const auto& source = paint.parts[Channel(slice) * 2 + component];
                 if (!source) continue;
+                if (draw.contour && !draw.gradient.positionedOpacity &&
+                    uint64_t(draw.bounds.Width()) * draw.bounds.Height() >= 32768)
+                    palettes[slice][component] = LookupContourPalette(*source, component != 0);
                 CRect rect = draw.paintBounds;
                 if (draw.paintSegments)
                 {
@@ -2221,6 +2301,10 @@ public:
                     {double(rect.left), double(rect.top), double(rect.right), double(rect.bottom)},
                     draw.paintScaleX, draw.paintScaleY, component != 0);
             }
+            paletteOnly[slice] = palettes[slice][0] && !samplers[slice][1].Active() &&
+                !draw.gradient.mode[Channel(slice)] && !dots[slice].period &&
+                !draw.boundary.Active() && draw.paintFade.amount <= 0;
+        }
     }
 
     DWORD getcolor1(int x, int y) override { return Sample(0, x, y); }

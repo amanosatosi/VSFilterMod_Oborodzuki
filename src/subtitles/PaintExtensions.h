@@ -80,9 +80,11 @@ struct ContourField
     int width;
     std::vector<Pixel> pixels;
 
+    const Pixel& PixelAt(int x, int y) const { return pixels[size_t(y) * width + x]; }
+
     ContourSample At(int x, int y) const
     {
-        const auto& sample = pixels[size_t(y) * width + x];
+        const auto& sample = PixelAt(x, y);
         return {sample.depth / 65535., sample.thickness / 4., true};
     }
 };

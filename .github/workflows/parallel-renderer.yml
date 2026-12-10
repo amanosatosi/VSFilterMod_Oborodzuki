@@ -10,6 +10,10 @@ on:
         description: Run the separate Mangetsu RGBA contour comparison
         type: boolean
         default: false
+      combined_4k:
+        description: Profile and compare the 4K combined rendering workload
+        type: boolean
+        default: false
   push:
     branches: [feature/parallel-event-rendering, codex/kfx-paint-extensions, codex/mangetsu-extensions-round-2, codex/mangetsu-extensions-round-3, codex/mangetsu-extensions-round-4, codex/mangetsu-parity-update, astra/extra-optimization-JustInCase]
     paths: ['src/**', '.github/parallel/**', '.github/workflows/parallel-renderer.yml']
@@ -220,6 +224,52 @@ jobs:
           name: modern-parity-results-${{ github.sha }}
           path: modern-results/
           if-no-files-found: error
+
+  combined-4k:
+    name: Profile and compare combined rendering at 4K
+    needs: build
+    if: github.ref_name == 'codex/mangetsu-parity-update' && (inputs.combined_4k || contains(github.event.head_commit.message, 'Combined-4K profile'))
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      COMBINED_BASELINE: f8beb9c24a20fd1ec7c7f92acdb25b634a3fcb80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: parallel-hosts-${{ github.sha }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.COMBINED_BASELINE }}
+          path: benchmark-source
+          persist-credentials: false
+      - name: Build the baseline release and separate instrumented renderers
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          pwsh -NoProfile -File .github\ci\build-bench-component.ps1 -Component baseline -Revision "%COMBINED_BASELINE%" || exit /b 1
+          move bundle baseline-release || exit /b 1
+          pwsh -NoProfile -File .github\ci\build-bench-component.ps1 -Component baseline-profile -Revision "%COMBINED_BASELINE%" || exit /b 1
+          move bundle baseline-profile || exit /b 1
+          pwsh -NoProfile -File .github\ci\build-bench-component.ps1 -Component profile -Revision "%GITHUB_SHA%" || exit /b 1
+          move bundle candidate-profile || exit /b 1
+      - name: Compare exact pixels, measure release builds and collect profiles
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force combined-4k-results
+          @{ cpu = @(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
+             image = $env:ImageVersion
+             baseline = $env:COMBINED_BASELINE
+             candidate = $env:GITHUB_SHA } | ConvertTo-Json -Depth 4 | Set-Content combined-4k-results/environment.json
+          python .github/parallel/combined-4k-benchmark.py hosts/render-bench.exe baseline-release/renderer.dll renderer/renderer.dll baseline-profile/renderer.dll candidate-profile/renderer.dll combined-4k-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: combined-4k-results-${{ github.sha }}
+          path: combined-4k-results/
+          if-no-files-found: warn
 
   profile:
     needs: build
