@@ -9,6 +9,8 @@ $fixtures = New-Item -ItemType Directory "$package/fixtures"
 $runtime = New-Item -ItemType Directory "$package/runtime"
 $runner = New-Item -ItemType Directory "$package/.github/ci"
 Copy-Item Run-Benchmark.bat, LICENSE "$package/"
+Copy-Item src/subtitles/modern/LICENSE.txt "$package/modern-path-LICENSE.txt"
+Copy-Item src/subtitles/modern/tess/LICENSE.txt "$package/libtess2-LICENSE.txt"
 Copy-Item "$PSScriptRoot/Run-PortableBenchmark.ps1", "$PSScriptRoot/portable_benchmark.py", "$PSScriptRoot/bench_fixtures.py" $runner
 Copy-Item "$PSScriptRoot/../parallel/scale_fixtures.py", "$PSScriptRoot/../kfx/fixture.py" $runner
 Copy-Item "$PSScriptRoot/shared.ass", "$PSScriptRoot/op.fx.4testing.ass" $fixtures

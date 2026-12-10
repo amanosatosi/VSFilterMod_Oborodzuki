@@ -18,8 +18,8 @@ permissions:
   actions: read
 env:
   CONTOUR_MANGETSU: d1116c44d897d85ee40842b1f8b9289a29d97d87
-  MANGETSU_REVISION: "${{ github.ref_name == 'codex/mangetsu-parity-update' && 'd1116c44d897d85ee40842b1f8b9289a29d97d87' || '39499c79d933c3fdd30c669964d2758a7721d679' }}"
-  PARITY_BASE: 5a77e19fba92bd012e65e1ad26e6ccf9449c24ed
+  MANGETSU_REVISION: "${{ github.ref_name == 'codex/mangetsu-parity-update' && '3dd75989777746af40eeab793cf37df2a54a2850' || '39499c79d933c3fdd30c669964d2758a7721d679' }}"
+  PARITY_BASE: c1936a92b96eaaa2e926a2cc2efd716fa2e102cd
   VCPKG_REVISION: f3419f137f1a1e79b33b880ae6845f873d87820b
   PARALLEL_FULL: "${{ inputs.full || contains(github.event.head_commit.message, 'Parallel-KFX full') }}"
   PARALLEL_QUICK: "${{ contains(github.event.head_commit.message, 'Parallel-KFX quick') }}"
@@ -179,6 +179,43 @@ jobs:
         with:
           name: parallel-results-${{ github.sha }}
           path: parallel-results/
+          if-no-files-found: error
+
+  modern-parity:
+    needs: build
+    if: github.ref_name == 'codex/mangetsu-parity-update' && !inputs.contour_comparison && !contains(github.event.head_commit.message, 'Contour-Engine comparison')
+    name: Drawings, decorations and Round 5 contours
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: parallel-hosts-${{ github.sha }}
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.PARITY_BASE }}
+          path: benchmark-source
+          persist-credentials: false
+      - name: Compile the exact pre-drawing baseline
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64 || exit /b 1
+          pwsh -File .github\ci\build-bench-component.ps1 -Component baseline -Revision "%PARITY_BASE%" || exit /b 1
+      - name: Compare rendering and benchmark on one runner
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force modern-results
+          @{ cpu = @(Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors)
+             image = $env:ImageVersion
+             baseline = $env:PARITY_BASE
+             candidate = $env:GITHUB_SHA } | ConvertTo-Json -Depth 4 | Set-Content modern-results/environment.json
+          python .github/parallel/modern-parity-benchmark.py hosts/render-bench.exe bundle/renderer.dll renderer/renderer.dll modern-results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: modern-parity-results-${{ github.sha }}
+          path: modern-results/
           if-no-files-found: error
 
   profile:

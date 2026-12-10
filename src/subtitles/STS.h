@@ -255,6 +255,7 @@ public:
     std::shared_ptr<const KfxPaint::OutlineStyle> boxRings;
     std::shared_ptr<const KfxPaint::BoxShape> boxShape;
     std::shared_ptr<const KfxPaint::DecorationPaint> decoration;
+    std::shared_ptr<const std::array<KfxPaint::DecorationBandStyle, 2>> decorationBands;
     double softScale, objectScale; // independent percentages
     // patch m007. symbol rotating
     int mod_fontOrient;

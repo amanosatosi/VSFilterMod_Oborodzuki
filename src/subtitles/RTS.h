@@ -158,6 +158,8 @@ public:
     }
     bool PrepareProjectedPath(const RenderGeometry::Perspective& projection, CPoint relativeOrigin,
         CPoint position, int64_t& areaBudget);
+    KfxPaint::PaintBoundary DecorationBoundary(int x, int top, int bottom, CPoint position, CPoint origin,
+        const RenderGeometry::Perspective* projection, CPoint projectionOrigin);
     void ResetProjectedPath();
     bool m_wrapAfter = false;
     bool HasNativeOutline() const;
@@ -193,6 +195,7 @@ public:
 
 class CPolygon : public CWord
 {
+    bool m_extendedClip;
     bool Get6BitFixedPoint(CStringW& str, LONG& ret);
     bool GetLONG(CStringW& str, LONG& ret);
     bool GetPOINT(CStringW& str, POINT& ret);
@@ -208,7 +211,8 @@ protected:
     virtual bool CreatePath();
 
 public:
-    CPolygon(STSStyle& style, CStringW str, int ktype, int kstart, int kend, double scalex, double scaley, int baseline);
+    CPolygon(STSStyle& style, CStringW str, int ktype, int kstart, int kend, double scalex, double scaley, int baseline,
+        bool extendedClip = false);
     virtual ~CPolygon();
 
     virtual CWord* Copy();
@@ -383,10 +387,21 @@ public:
         bool inverse;
     };
     std::unique_ptr<VectorClip> m_vectorClip;
+    bool m_modernDrawing = false, m_hasModernDrawing = false;
+    CWord* m_currentDrawing = nullptr;
     struct LineAlignment { int first, inherited, full; };
     std::map<int, LineAlignment> m_lineAlignment;
     int m_logicalLine = 0, m_textAnchor = -1, m_textWidth = 0;
     unsigned m_positionedAlphaScopes = 0;
+    struct DecorationRun
+    {
+        std::unique_ptr<CLine> line;
+        int left, right, top, bottom;
+        bool front;
+    };
+    std::array<std::vector<DecorationRun>, 2> m_decorationRuns;
+    bool m_hasDecorationBands = false;
+    void CreateDecorationBands(bool scaledBorder);
     void CreateEventBox(int borderStyle, int time, bool scaledBorder);
     void AddBoxRegion(CWord& word, double left, double top, double right, double bottom, bool scaledBorder);
 #endif
@@ -482,6 +497,9 @@ class CRenderedTextSubtitle : public CSimpleTextSubtitle, public ISubPicProvider
     void ParseEffect(CSubtitle* sub, CString str);
     void ParseString(CSubtitle* sub, CStringW str, STSStyle& style);
     void ParsePolygon(CSubtitle* sub, CStringW str, STSStyle& style);
+#ifdef _VSMOD
+    void ParseModernDrawing(CSubtitle& sub, const CStringW& str, STSStyle& style);
+#endif
     bool ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& style, STSStyle& org, bool fAnimate = false,
         const KfxPaint::SlideSettings* inheritedSlides = nullptr, const std::vector<OverrideTag>* compiled = nullptr);
 #ifdef _VSMOD

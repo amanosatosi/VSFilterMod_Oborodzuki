@@ -3677,6 +3677,7 @@ void STSStyle::SetDefault()
     boxRings.reset();
     boxShape.reset();
     decoration.reset();
+    decorationBands.reset();
     softScale = objectScale = 100;
     // patch m007. symbol rotating
     mod_fontOrient = 0;
@@ -3731,6 +3732,7 @@ bool STSStyle::operator == (STSStyle& s)
            && boxRings == s.boxRings
            && boxShape == s.boxShape
            && decoration == s.decoration
+           && decorationBands == s.decorationBands
            && softScale == s.softScale
            && objectScale == s.objectScale
            // patch m007. symbol rotating
@@ -3813,6 +3815,7 @@ void STSStyle::mod_CopyStyleFrom(STSStyle& s)
     boxRings = s.boxRings;
     boxShape = s.boxShape;
     decoration = s.decoration;
+    decorationBands = s.decorationBands;
     softScale = s.softScale;
     objectScale = s.objectScale;
     // patch m007. symbol rotating

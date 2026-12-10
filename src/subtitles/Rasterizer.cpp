@@ -50,6 +50,25 @@ static thread_local OverlayDrawList* activeOverlayDraws = nullptr;
 #ifdef _VSMOD
 static thread_local const OverlayPaintScope* activeKfxPaint = nullptr;
 static thread_local ContourGeometryCache* activeContourCache = nullptr;
+static thread_local std::shared_ptr<const DrawingKnockout> activeDrawingKnockout;
+
+DrawingKnockoutScope::DrawingKnockoutScope(std::shared_ptr<const DrawingKnockout> mask)
+    : previous(std::move(activeDrawingKnockout))
+{
+    activeDrawingKnockout = std::move(mask);
+}
+
+DrawingKnockoutScope::~DrawingKnockoutScope() { activeDrawingKnockout = std::move(previous); }
+
+static thread_local const std::shared_ptr<const DecorationSlice>* activeDecorationSlice;
+
+DecorationSliceScope::DecorationSliceScope(const std::shared_ptr<const DecorationSlice>& slice)
+    : previous(activeDecorationSlice)
+{
+    activeDecorationSlice = &slice;
+}
+
+DecorationSliceScope::~DecorationSliceScope() { activeDecorationSlice = previous; }
 
 namespace
 {
@@ -105,6 +124,20 @@ OverlayPaintScope::~OverlayPaintScope()
 }
 
 bool IsCapturingOverlays() { return activeOverlayDraws != nullptr; }
+
+std::shared_ptr<const DrawingKnockout> Rasterizer::CopyDrawingKnockout(CPoint position) const
+{
+    if (!mpOverlayBuffer || mOverlayHeight <= 0 || mOverlayWidth <= 0 ||
+        mOverlayWidth > (16 * 1024 * 1024) / mOverlayHeight) return {};
+    auto mask = std::make_shared<DrawingKnockout>();
+    const int x = (position.x + mOffsetX + 4) >> 3;
+    const int y = (position.y + mOffsetY + 4) >> 3;
+    mask->bounds.SetRect(x, y, x + mOverlayWidth, y + mOverlayHeight);
+    mask->coverage.resize(size_t(mOverlayWidth) * mOverlayHeight);
+    for (size_t i = 0; i < mask->coverage.size(); ++i)
+        mask->coverage[i] = mpOverlayBuffer[i * 2];
+    return mask;
+}
 #endif
 
 OverlayCaptureScope::OverlayCaptureScope(OverlayDrawList& list) : previous(activeOverlayDraws)
@@ -2234,6 +2267,35 @@ void OverlayDraw::Blend(int top, int bottom) const
 #endif
     auto* alpha = alphaMask ? &mask : nullptr;
 #ifdef _VSMOD
+    if (decorationSlice)
+    {
+        class SliceAlpha : public COverlayGetter
+        {
+            const OverlayDraw& draw;
+        public:
+            explicit SliceAlpha(const OverlayDraw& source) : draw(source) {}
+            DWORD getcolor1(int x, int y) override
+            {
+                if (!draw.decorationSlice->Contains(draw.bounds.left + x, draw.bounds.bottom - y - 1)) return 0;
+                return draw.alphaMask ? draw.maskPosition.GetAlphaValue(x, y) : 64;
+            }
+            DWORD getcolor2(int x, int y) override { return getcolor1(x, y); }
+        } slice(*this);
+        COverlayKfxPaint extended(*this);
+        if (gradient.paint)
+        {
+            color = &extended;
+            if (!body && alphaMask) band.s = band.src;
+        }
+        if (g_cpuid.m_flags & CCpuID::sse2)
+            BlendOverlay<COverlayMixerSSE2>(band, body, color, &slice);
+        else
+            BlendOverlay<COverlayMixer>(band, body, color, &slice);
+#ifndef _M_X64
+        _mm_empty();
+#endif
+        return;
+    }
     if (gradient.paint || boundary.Active() || (legacyShading && paintFade.amount > 0))
     {
         if (boundary.Active())
@@ -2303,6 +2365,12 @@ struct PositionedDraw
         for (int x = 0; x < int(row.size()); ++x)
         {
             auto& pixel = row[x];
+            const int screenX = draw.bounds.left + x;
+            if (draw.decorationSlice && !draw.decorationSlice->Contains(screenX, y))
+            {
+                pixel.coverage = 0;
+                continue;
+            }
             pixel.coverage = draw.body ? selected[2 * x] :
                 BYTE((std::max)(0, source[2 * x + 1] - source[2 * x]));
             if (draw.alphaMask && pixel.coverage)
@@ -2310,7 +2378,6 @@ struct PositionedDraw
             if (!pixel.coverage) continue;
             pixel.color = x < divider ? color.getcolor1(x, fromBottom) : color.getcolor2(x, fromBottom);
             const unsigned original = pixel.coverage * (pixel.color >> 24) >> 6;
-            const int screenX = draw.bounds.left + x;
             auto& remaining = above[screenX - left];
             const auto inverse = opacity.At(screenX + 0.5, y + 0.5, 0, 0);
             if (inverse)
@@ -2397,6 +2464,51 @@ void BlendCapturedBands(const std::vector<const OverlayDraw*>& draws, int top, i
 {
     for (size_t i = 0; i < draws.size();)
     {
+        if (const auto* knockout = draws[i]->knockout.get())
+        {
+            const auto* first = draws[i];
+            size_t end = i + 1;
+            CRect bounds = first->bounds;
+            while (end < draws.size() && draws[end]->knockout.get() == knockout)
+                bounds |= draws[end++]->bounds;
+            bounds &= knockout->bounds;
+            bounds.top = (std::max)(bounds.top, LONG(top));
+            bounds.bottom = (std::min)(bounds.bottom, LONG(bottom));
+            std::vector<DWORD> saved;
+            if (!bounds.IsRectEmpty())
+            {
+                saved.resize(size_t(bounds.Width()) * bounds.Height());
+                const auto row = [&](int y) {
+                    return reinterpret_cast<DWORD*>(reinterpret_cast<BYTE*>(first->info.dst) +
+                        ptrdiff_t(y - first->bounds.top) * first->info.pitch) + bounds.left - first->bounds.left;
+                };
+                for (int y = bounds.top; y < bounds.bottom; ++y)
+                    std::copy_n(row(y), bounds.Width(), saved.data() + size_t(y - bounds.top) * bounds.Width());
+                BlendPositionedOverlays(draws.data() + i, end - i, top, bottom);
+                for (int y = bounds.top; y < bounds.bottom; ++y)
+                {
+                    auto* dst = row(y);
+                    const auto* old = saved.data() + size_t(y - bounds.top) * bounds.Width();
+                    const auto* coverage = knockout->coverage.data() +
+                        size_t(y - knockout->bounds.top) * knockout->bounds.Width() + bounds.left - knockout->bounds.left;
+                    for (int x = 0; x < bounds.Width(); ++x)
+                    {
+                        const unsigned cut = coverage[x];
+                        if (cut == 64) dst[x] = old[x];
+                        else if (cut)
+                        {
+                            DWORD color = 0;
+                            for (int shift = 0; shift <= 24; shift += 8)
+                                color |= ((((old[x] >> shift) & 255) * cut + ((dst[x] >> shift) & 255) * (64 - cut) + 32) >> 6) << shift;
+                            dst[x] = color;
+                        }
+                    }
+                }
+            }
+            else BlendPositionedOverlays(draws.data() + i, end - i, top, bottom);
+            i = end;
+            continue;
+        }
         const auto* owner = draws[i]->captureOwner;
         if (!owner || !owner->hasPositionedAlpha)
         {
@@ -2404,7 +2516,7 @@ void BlendCapturedBands(const std::vector<const OverlayDraw*>& draws, int top, i
             continue;
         }
         size_t end = i + 1;
-        while (end < draws.size() && draws[end]->captureOwner == owner) ++end;
+        while (end < draws.size() && draws[end]->captureOwner == owner && !draws[end]->knockout) ++end;
         BlendPositionedOverlays(draws.data() + i, end - i, top, bottom);
         i = end;
     }
@@ -2419,7 +2531,7 @@ void OverlayDrawList::Blend() const
         std::vector<const OverlayDraw*> commands;
         commands.reserve(draws.size());
         for (const auto& draw : draws) commands.push_back(&draw);
-        BlendPositionedOverlays(commands.data(), commands.size(), 0, INT_MAX);
+        BlendCapturedBands(commands, 0, INT_MAX);
         return;
     }
 #endif
@@ -2558,6 +2670,8 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int x
     draw.gradient.yoffset = yo;
     draw.gradient.clipDiff = (std::max)(0, yBeforeClip + mOverlayHeight - int(clipRect.bottom));
     draw.colorType = typ;
+    draw.knockout = activeDrawingKnockout;
+    if (activeDecorationSlice) draw.decorationSlice = *activeDecorationSlice;
     if (mod_grad.paint && (typ == 2 || typ == 3)) draw.contour = m_contourField;
     if (boundary) draw.boundary = *boundary;
     draw.reversePaint = reversePaint && mod_grad.paint;
@@ -2619,7 +2733,7 @@ CRect Rasterizer::Draw(SubPicDesc& spd, CRect& clipRect, byte* pAlphaMask, int x
     {
 #ifdef _VSMOD
         draw.captureOwner = activeOverlayDraws;
-        if (draw.gradient.positionedOpacity) activeOverlayDraws->hasPositionedAlpha = true;
+        if (draw.gradient.positionedOpacity || draw.knockout) activeOverlayDraws->hasPositionedAlpha = true;
 #endif
         activeOverlayDraws->draws.push_back(std::move(draw));
     }

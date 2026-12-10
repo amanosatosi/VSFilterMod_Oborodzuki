@@ -48,6 +48,8 @@ jobs:
           mkdir dist || exit /b 1
           copy "%dll%" dist\ || exit /b 1
           copy LICENSE dist\ || exit /b 1
+          copy src\subtitles\modern\tess\LICENSE.txt dist\libtess2-LICENSE.txt || exit /b 1
+          copy src\subtitles\modern\LICENSE.txt dist\modern-path-LICENSE.txt || exit /b 1
           copy README.md dist\ || exit /b 1
 
       - name: Run focused CSRI gradient direction pixels
@@ -58,6 +60,10 @@ jobs:
         if: matrix.arch == 'x64'
         run: python .github/parallel/mangetsu-parity.py dist/VSFilterModOborodzuki.dll
 
+      - name: Render modern drawing and decoration fixtures through CSRI
+        if: matrix.arch == 'x64'
+        run: python .github/parallel/modern-render-check.py dist/VSFilterModOborodzuki.dll
+
       - name: Check outline, Gaussian and paint kernels with AddressSanitizer
         if: matrix.arch == 'x64'
         shell: cmd
@@ -67,6 +73,8 @@ jobs:
             cl /nologo /std:c++17 /O1 /EHsc /MD /fsanitize=address .github\parallel\%%T.cpp /Fe:%%T.exe || exit /b 1
             %%T.exe || exit /b 1
           )
+          cl /nologo /std:c11 /O1 /MD /fsanitize=address /Isrc\subtitles\modern\tess\Include .github\parallel\modern-path-check.c src\subtitles\modern\ModernPath.c src\subtitles\modern\tess\Source\*.c /Fe:modern-path-check.exe || exit /b 1
+          modern-path-check.exe || exit /b 1
 
       - uses: actions/upload-artifact@v4
         with:

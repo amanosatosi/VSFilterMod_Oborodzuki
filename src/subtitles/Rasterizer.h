@@ -77,6 +77,41 @@ public:
 
 struct OverlayDrawList;
 
+#ifdef _VSMOD
+struct DrawingKnockout
+{
+    CRect bounds;
+    std::vector<BYTE> coverage;
+};
+
+class DrawingKnockoutScope
+{
+    std::shared_ptr<const DrawingKnockout> previous;
+public:
+    explicit DrawingKnockoutScope(std::shared_ptr<const DrawingKnockout> mask);
+    ~DrawingKnockoutScope();
+};
+
+struct DecorationSlice
+{
+    KfxPaint::PaintBoundary left, right;
+
+    bool Contains(int x, int y) const
+    {
+        const auto value = [=](const KfxPaint::PaintBoundary& p) { return (x + .5) * p.x + (y + .5) * p.y; };
+        return (!left.Active() || value(left) >= left.offset) && (!right.Active() || value(right) < right.offset);
+    }
+};
+
+class DecorationSliceScope
+{
+    const std::shared_ptr<const DecorationSlice>* previous;
+public:
+    explicit DecorationSliceScope(const std::shared_ptr<const DecorationSlice>& slice);
+    ~DecorationSliceScope();
+};
+#endif
+
 struct OverlayDraw
 {
     CRect bounds;
@@ -93,6 +128,8 @@ struct OverlayDraw
     KfxPaint::Fade paintFade;
     KfxPaint::PaintBoundary boundary;
     std::shared_ptr<const KfxPaint::ContourField> contour;
+    std::shared_ptr<const DrawingKnockout> knockout;
+    std::shared_ptr<const DecorationSlice> decorationSlice;
     double paintScaleX = 1, paintScaleY = 1;
     bool reversePaint = false;
     const OverlayDrawList* captureOwner = nullptr;
@@ -282,6 +319,7 @@ public:
     };
     void UsePrimaryContour(bool active);
     void PrepareBoxContour(size_t split);
+    std::shared_ptr<const DrawingKnockout> CopyDrawingKnockout(CPoint position) const;
     bool CreateOutlineRings(const std::vector<OutlineTarget>& layers, Rasterizer* shadow);
     bool CreateDecorationMask(const Rasterizer& decorated, const Rasterizer& glyphs);
 #endif

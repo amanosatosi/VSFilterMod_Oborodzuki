@@ -2,6 +2,8 @@
 
 The Round 5 port uses Oborodzuki master `1d08b5721c885703b02c52d179106f1596d54492` and Mangetsu `d1116c44d897d85ee40842b1f8b9289a29d97d87`. The reference range starts at `60e06ef0d4535c5403f446fd46b996df4d0d2560`. The [KFX](kfx-paint-extensions.md), [Round 2](mangetsu-extensions-round-2.md), [Round 3](mangetsu-extensions-round-3.md), and [parallel rendering](parallel-rendering.md) guides describe prior extensions and renderer behavior.
 
+The [modern drawings and advanced decorations update](modern-drawings-and-decorations.md) uses Mangetsu `3dd75989777746af40eeab793cf37df2a54a2850` and compares against the Round 5 branch at `c1936a92b96eaaa2e926a2cc2efd716fa2e102cd`.
+
 ## Furigana
 
 `\furim(x,y)` sets signed attachment-relative margins for subsequent furigana groups. X follows the reading axis and Y moves away from each reading's attachment side. Use a negative Y to place a reading closer to, or over, its base.
@@ -46,6 +48,8 @@ Entries marked **Implemented and verified** describe the scope exercised by the 
 
 | Mangetsu feature | Status | Coverage or limitation |
 | --- | --- | --- |
+| Modern drawings, Boolean holes, knockout compositing and additive vector clip curves | Implemented with documented limitations | The standalone path tests cover precision, overlapping holes, operation isolation, and curve geometry. Full CSRI and benchmark results are tracked in the [drawing guide](modern-drawings-and-decorations.md). |
+| Advanced horizontal underline and strikeout | Implemented with documented limitations | Native bands use selected shaping metrics and accept the same authoring tags through `OBRS`. See the [decoration guide](modern-drawings-and-decorations.md) for scope and verification. |
 | Native furigana, normal/reverse/pairs, native vertical profiles | Implemented with documented limitations | Existing shaping and wrapping fixtures plus Round 5 CSRI margin fixture. Rendering parity uses geometry and paint comparisons across font engines. |
 | `\furim` expressions, `\furipos` precedence, explicit zero, animation and `OBRS` defaults | Implemented and verified | CSRI cases cover declaration order, resets, and seeks in horizontal and native vertical layout with Japanese and Myanmar samples. |
 | Furigana base-axis scaling and all four attachment directions | Implemented with documented limitations | Unequal axes, horizontal and vertical readings, reverse syntax, and pairs appear in the fixtures. Direct displacement checks for all four sides across `\scale` values remain open. |
