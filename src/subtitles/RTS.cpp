@@ -4023,7 +4023,7 @@ void CSubtitle::CreateDecorationBands(bool scaledBorder)
                 }
                 const double sy = m_scaley * scale * 8;
                 center += origin.y + band->offset * sy;
-                const double thickness = std::clamp(band->thickness * sy + natural * band->fontThickness, 0., 8192.);
+                const double thickness = (std::max)(0., (std::min)(8192., band->thickness * sy + natural * band->fontThickness));
                 glyphs.push_back({word, origin.x, origin.x + word->m_width, inkRight, center, thickness, band});
                 enabled = false;
             }
@@ -4070,7 +4070,7 @@ void CSubtitle::CreateDecorationBands(bool scaledBorder)
                 {
                     auto& selected = glyphs[run];
                     const auto& prop = *selected.band;
-                    const auto& source = selected.word->m_style;
+                    auto& source = selected.word->m_style;
                     for (stop = run + 1; stop < first && source == glyphs[stop].word->m_style; ++stop) {}
                     STSStyle style(source);
                     if (style.fontScaleX != 0 && style.fontScaleY != 0)
@@ -4120,7 +4120,7 @@ void CSubtitle::CreateDecorationBands(bool scaledBorder)
                     }
                     const double effectX = 8 * (scaledBorder ? m_scalex : 1) * style.objectScale / 100;
                     const double effectY = 8 * (scaledBorder ? m_scaley : 1) * style.objectScale / 100;
-                    if (prop.border)
+                    if (prop.border != KfxPaint::InheritedDecorationEffect)
                     {
                         if (style.nativeOutline && !style.nativeOutline->layers.empty() && !style.nativeOutline->layers.front().number)
                         {
@@ -4129,23 +4129,27 @@ void CSubtitle::CreateDecorationBands(bool scaledBorder)
                             style.nativeOutline = std::move(outline);
                         }
                         else style.nativeOutline.reset();
-                        style.outlineWidthX = *prop.border * effectX;
-                        style.outlineWidthY = *prop.border * effectY;
+                        style.outlineWidthX = prop.border * effectX;
+                        style.outlineWidthY = prop.border * effectY;
                     }
-                    if (prop.shadow)
+                    if (prop.shadow != KfxPaint::InheritedDecorationEffect)
                     {
-                        style.shadowDepthX = *prop.shadow * effectX;
-                        style.shadowDepthY = *prop.shadow * effectY;
+                        style.shadowDepthX = prop.shadow * effectX;
+                        style.shadowDepthY = prop.shadow * effectY;
                     }
-                    if (prop.blur) style.fGaussianBlurX = style.fGaussianBlurY = *prop.blur * style.objectScale / 100;
+                    if (prop.blur != KfxPaint::InheritedDecorationEffect)
+                        style.fGaussianBlurX = style.fGaussianBlurY = prop.blur * style.objectScale / 100;
                     // Each paint span sees the interior of the same band. Only the outer ends have an outline.
                     for (unsigned index = 0; index < 2; ++index)
-                        if (const auto& field = paint->parts[index]; field && !field->positioned)
+                    {
+                        const auto& field = paint->parts[index];
+                        if (field && !field->positioned)
                         {
                             auto local = std::make_shared<KfxPaint::Paint>(*field);
                             local->segment = 0;
                             paint->parts[index] = std::move(local);
                         }
+                    }
                     style.mod_grad.paint = std::move(paint);
                     style.decoration.reset();
                     style.decorationBands.reset();
@@ -8590,11 +8594,14 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                 ? std::make_shared<std::array<DecorationBandStyle, 2>>(*style.decorationBands)
                 : std::make_shared<std::array<DecorationBandStyle, 2>>();
             auto& band = (*state)[d.kind];
+            const auto bound = [](double value, double minimum, double maximum) {
+                return (std::max)(minimum, (std::min)(value, maximum));
+            };
             const auto scalar = [&](const CStringW& text, double from, double& result,
                 double minimum = -8192., double maximum = 8192.) {
                 AssNumeric::Operand operand;
                 if (!readOperand(text, false, false, operand)) return false;
-                result = CalcAnimation(std::clamp(operand.Resolve(from), minimum, maximum), from, fAnimate);
+                result = CalcAnimation(bound(operand.Resolve(from), minimum, maximum), from, fAnimate);
                 return true;
             };
             if (d.property == D::Gradient)
@@ -8644,8 +8651,8 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     AssNumeric::Operand operand;
                     if (!readOperand(percent ? argument.Left(argument.GetLength() - 1) : argument, false, false, operand)) continue;
                     const double distance = percent ? (operand.relative ? band.thickness : 0) :
-                        std::clamp(operand.Resolve(band.thickness), 0., 8192.);
-                    const double relative = percent ? std::clamp(operand.Resolve(band.fontThickness * 100) / 100, 0., 8192.) :
+                        bound(operand.Resolve(band.thickness), 0., 8192.);
+                    const double relative = percent ? bound(operand.Resolve(band.fontThickness * 100) / 100, 0., 8192.) :
                         (operand.relative ? band.fontThickness : 0);
                     band.thickness = CalcAnimation(distance, band.thickness, fAnimate);
                     band.fontThickness = CalcAnimation(relative, band.fontThickness, fAnimate);
@@ -8669,7 +8676,8 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
                     {
                         double value;
                         const double inherited = shadow ? style.shadowDepthY : blur ? style.fGaussianBlurY : style.outlineWidthY;
-                        if (!scalar(argument, (band.*field).value_or(inherited), value, shadow ? -8192. : 0., blur ? 100. : 8192.)) continue;
+                        const double from = band.*field == InheritedDecorationEffect ? inherited : band.*field;
+                        if (!scalar(argument, from, value, shadow ? -8192. : 0., blur ? 100. : 8192.)) continue;
                         band.*field = value;
                     }
                     break;

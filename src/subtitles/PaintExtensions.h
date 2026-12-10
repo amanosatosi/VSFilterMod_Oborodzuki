@@ -6,7 +6,6 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <utility>
 #include <vector>
 #include "RenderProfile.h"
@@ -244,12 +243,14 @@ struct DecorationPaint
     bool Active() const { return color >= 0 || inverseAlpha >= 0 || paint[0] || paint[1]; }
 };
 
+constexpr double InheritedDecorationEffect = -1e100;
+
 struct DecorationBandStyle
 {
     // Thickness is the sum of a script distance and a multiple of font metrics.
     double thickness = 0, fontThickness = 1;
     double offset = 0, left = 0, right = 0, radius = 0;
-    std::optional<double> border, shadow, blur;
+    double border = InheritedDecorationEffect, shadow = InheritedDecorationEffect, blur = InheritedDecorationEffect;
     int color = -1, alpha = -1, borderColor = -1, borderAlpha = -1;
     unsigned plane = 0;
     bool extend = false, separate = false;
@@ -258,7 +259,8 @@ struct DecorationBandStyle
     bool Active() const
     {
         return thickness != 0 || fontThickness != 1 || offset != 0 || left != 0 || right != 0 || radius != 0 ||
-            border || shadow || blur || color >= 0 || alpha >= 0 || borderColor >= 0 || borderAlpha >= 0 ||
+            border != InheritedDecorationEffect || shadow != InheritedDecorationEffect || blur != InheritedDecorationEffect ||
+            color >= 0 || alpha >= 0 || borderColor >= 0 || borderAlpha >= 0 ||
             plane || extend || separate || gradient || alphaGradient;
     }
 };
