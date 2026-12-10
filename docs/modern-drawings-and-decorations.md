@@ -106,3 +106,18 @@ The playback comparison used the exact Round 5 baseline and renderer commit `37b
 | Candidate | 8 | 2.708 | 2.553 | 6.104 | 7.930 | 16.468 | 369.3 | 67.9 | 1.87× | 0 |
 
 Windows x86 and x64 Release builds and CSRI loading passed. The x64 job also passed the focused pixel tests, existing parity suite and AddressSanitizer checks. [Windows builds and rendering checks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48615620401) · [Mangetsu RGBA comparisons](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48615620314)
+
+### 4K combined rendering optimization
+
+The exact pre-change baseline was `f8beb9c24a20fd1ec7c7f92acdb25b634a3fcb80`, and the optimized renderer was `03695b4da0ba347dc2674a7e047d8da9898f5b76`. One Windows 2022 runner with an AMD EPYC 7763, two physical cores and four logical processors ran three alternating trials per revision at four workers. The original 16-event fixture used the same 120 seek timestamps in both release builds. The historical 276.965 ms result above came from the EPYC 9V45 runner. [Same-runner comparison, profiles and exact pixel checks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48642953048/artifacts/16456507620)
+
+| Workload | Revision | Mean ms | Median ms | P95 ms | P99 ms | Worst ms | FPS | CPU ms/frame | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Combined 4K | Baseline | 440.466 | 433.176 | 593.881 | 602.860 | 635.359 | 2.27 | 1,269.92 | 375.24 |
+| Combined 4K | Optimized | 395.136 | 384.289 | 540.233 | 563.384 | 574.998 | 2.53 | 1,082.81 | 376.79 |
+| Combined 1080p | Baseline | 107.772 | 108.063 | 128.701 | 136.463 | 137.558 | 9.28 | 333.72 | 144.77 |
+| Combined 1080p | Optimized | 101.535 | 101.147 | 118.241 | 123.179 | 128.083 | 9.85 | 305.73 | 146.05 |
+
+The same-runner 4K mean fell 10.3% with a 1.55 MiB increase in peak working set. The separate profiles show summed worker time per frame fell from 592.534 to 530.088 ms for rasterization, 534.483 to 365.168 ms for contour compositing and 319.498 to 174.187 ms for sampling paint stops. The distance-transform timings stayed near their baseline measurements. Rasterization and compositing still dominate this workload.
+
+SSE2 now accumulates the interiors of long coverage spans in eight-pixel blocks. The original scalar endpoints and six-bit coverage arithmetic are preserved. Repeated large, unpositioned two-stop contour paints can use a bounded worker-local palette computed at all 65,536 stored depths. The original sampler still handles positioned paint, wipes and multistop gradients. All 160 comparisons matched every BGRX byte, covering 120 original 4K seeks, additional checks at 1, 2, 6 and 8 workers, and independent contour alpha with clipping. The mean of the legacy 4K drawing control moved from 1.160 to 1.155 ms. The 1080p Round 5 contour control moved from 91.156 to 88.614 ms. [Windows renderer tests](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/48642952920)
