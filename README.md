@@ -2,6 +2,8 @@ VSFilterMod Oborodzuki, A modification of VSFilterMod by Amano Satoshi Fansubs. 
 
 New override tags from vsfiltermod and Vmoe: [wiki page](https://github.com/computerfan/VSFilterMod/wiki)
 New additions from me: [wiki page](https://github.com/amanosatosi/libassmod/wiki)
+
+The [Mangetsu parity guide](docs/mangetsu-parity.md) covers furigana margins, contour paint, shared columns, clip scaling, and renderer verification.
 Important note: **DO NOT use mod tags in a softsub (ASS file) distribution**, because most players just ignore them.
 
 this vsfiltermod repo adds all extension from [mangetsu](https://github.com/amanosatosi/libassmod/tree/mangetsu) and optimized for better playback. should be 3x faster than vanilla vsfiltermod. 

@@ -77,6 +77,41 @@ public:
 
 struct OverlayDrawList;
 
+#ifdef _VSMOD
+struct DrawingKnockout
+{
+    CRect bounds;
+    std::vector<BYTE> coverage;
+};
+
+class DrawingKnockoutScope
+{
+    std::shared_ptr<const DrawingKnockout> previous;
+public:
+    explicit DrawingKnockoutScope(std::shared_ptr<const DrawingKnockout> mask);
+    ~DrawingKnockoutScope();
+};
+
+struct DecorationSlice
+{
+    KfxPaint::PaintBoundary left, right;
+
+    bool Contains(int x, int y) const
+    {
+        const auto value = [=](const KfxPaint::PaintBoundary& p) { return (x + .5) * p.x + (y + .5) * p.y; };
+        return (!left.Active() || value(left) >= left.offset) && (!right.Active() || value(right) < right.offset);
+    }
+};
+
+class DecorationSliceScope
+{
+    const std::shared_ptr<const DecorationSlice>* previous;
+public:
+    explicit DecorationSliceScope(const std::shared_ptr<const DecorationSlice>& slice);
+    ~DecorationSliceScope();
+};
+#endif
+
 struct OverlayDraw
 {
     CRect bounds;
@@ -92,6 +127,9 @@ struct OverlayDraw
     CRect paintBounds{0, 0, 0, 0};
     KfxPaint::Fade paintFade;
     KfxPaint::PaintBoundary boundary;
+    std::shared_ptr<const KfxPaint::ContourField> contour;
+    std::shared_ptr<const DrawingKnockout> knockout;
+    std::shared_ptr<const DecorationSlice> decorationSlice;
     double paintScaleX = 1, paintScaleY = 1;
     bool reversePaint = false;
     const OverlayDrawList* captureOwner = nullptr;
@@ -117,6 +155,28 @@ struct OverlayDrawList
 
 #ifdef _VSMOD
 void BlendCapturedBands(const std::vector<const OverlayDraw*>& draws, int top, int bottom);
+
+class ContourGeometryCache
+{
+    struct Storage;
+    std::unique_ptr<Storage> storage;
+    friend class Rasterizer;
+
+public:
+    ContourGeometryCache();
+    ~ContourGeometryCache();
+};
+
+class ContourCacheScope
+{
+    ContourGeometryCache* previous;
+
+public:
+    explicit ContourCacheScope(ContourGeometryCache& cache);
+    ~ContourCacheScope();
+    ContourCacheScope(const ContourCacheScope&) = delete;
+    ContourCacheScope& operator=(const ContourCacheScope&) = delete;
+};
 #endif
 
 #ifdef _VSMOD
@@ -172,6 +232,11 @@ private:
     tSpanBuffer mWideOutline;
     int mWideBorder;
 #ifdef _VSMOD
+    struct ContourShapes;
+    std::unique_ptr<ContourShapes> m_contourShapes;
+    std::shared_ptr<const KfxPaint::ContourField> m_contourField;
+    bool m_primaryContour = false;
+    void RasterizeContour(int xsub, int ysub);
     struct ContourEdge { LONG x0, y0, x1, y1; unsigned contour; };
     std::unique_ptr<std::vector<ContourEdge>> m_geometricEdges;
     unsigned m_geometricContour = 0;
@@ -250,7 +315,11 @@ public:
     {
         int x, y;
         Rasterizer* mask;
+        bool contour;
     };
+    void UsePrimaryContour(bool active);
+    void PrepareBoxContour(size_t split);
+    std::shared_ptr<const DrawingKnockout> CopyDrawingKnockout(CPoint position) const;
     bool CreateOutlineRings(const std::vector<OutlineTarget>& layers, Rasterizer* shadow);
     bool CreateDecorationMask(const Rasterizer& decorated, const Rasterizer& glyphs);
 #endif

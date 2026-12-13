@@ -1,6 +1,7 @@
 """Shared worker-scaling fixtures."""
 
 from textwrap import dedent
+import os
 
 
 def scale_fixtures(source, root):
@@ -17,6 +18,15 @@ def scale_fixtures(source, root):
                            r"\iclip(m 800 300 l 1200 300 1200 750 800 750)\fry20"),
                  "random": (16, r"\rnd0.2\rnds42\jitter(1,1,1,1,50,7)"),
                  "lua": (16, r"\eventstyle")}
+    if os.environ.get("GITHUB_REF_NAME") == "codex/mangetsu-parity-update":
+        scenarios.update({
+            "parity-ruby": (16, r"\furim(5,10)\t(0,4000,\furim(18,-4))"),
+            "parity-columns": (16, r"\col10"),
+            "parity-contour": (16, r"\bord5\2bs8\3grd(iso,$white,$black)\2bgrd(osi,$black,$white)"
+                                     r"\grds3\grdsdosi\t(0,4000,\2bs14\2bgrd(180,$white,$black))"),
+            "parity-clip": (16, r"\iclip(2,m 1200 550 l 2330 550 2330 1540 1200 1540)"
+                                  r"\clippos(-30,10)\t(0,4000,\clips150)"),
+        })
     lua = root / "callbacks.lua"
     lua.write_text(dedent("""\
     counter = 0
@@ -49,9 +59,14 @@ def scale_fixtures(source, root):
                 mode = ["over", "add", "sub", "mult", "scr", "diff", "rsub", "isub"][index % 8]
                 event_effects = effects.replace(r"\blendadd", r"\blend" + mode)
             effect = "Banner;10;0;40" if name == "banner" else "Scroll up;80;900;20;40" if name == "scroll" else ""
+            body = f"Worker overlap event {index}"
+            if name == "parity-ruby":
+                body = "<日本語|にほんご><မြန်မာ||စာ>"
+            elif name == "parity-columns":
+                body = "|".join(("日本語" * (index % 4), str(index), "မြန်မာ"))
             text += (f"Dialogue: {index},0:00:01.00,0:00:05.00,Default,,0,0,0,{effect},"
                      rf"{{\an5\pos({350 + index % 8 * 160},{180 + index % 6 * 120}){motion}{event_effects}}}"
-                     f"Worker overlap event {index}"
+                     + body
                      + (" 日本語 မြန်မာ" if name == "mixed" else "") + "\n")
         (root / f"{name}.ass").write_text(text, encoding="utf-8")
         if name == "lua":

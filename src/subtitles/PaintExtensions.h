@@ -61,11 +61,40 @@ inline Rect Unite(Rect a, Rect b)
             (std::max)(a.right, b.right), (std::max)(a.bottom, b.bottom)};
 }
 
+enum class ContourDirection : unsigned char { None, InsideOut, OutsideIn };
+
+struct ContourSample
+{
+    double depth = 0, thickness = 0;
+    bool valid = false;
+
+    double At(ContourDirection direction) const
+    {
+        return direction == ContourDirection::OutsideIn ? 1 - depth : depth;
+    }
+};
+
+struct ContourField
+{
+    struct Pixel { std::uint16_t depth, thickness; };
+    int width;
+    std::vector<Pixel> pixels;
+
+    const Pixel& PixelAt(int x, int y) const { return pixels[size_t(y) * width + x]; }
+
+    ContourSample At(int x, int y) const
+    {
+        const auto& sample = PixelAt(x, y);
+        return {sample.depth / 65535., sample.thickness / 4., true};
+    }
+};
+
 struct SlideDirection
 {
     double angle = -1; // Automatic is outside the normalized angle range.
+    ContourDirection contour = ContourDirection::None;
 
-    bool IsSet() const { return angle >= 0; }
+    bool IsSet() const { return angle >= 0 || contour != ContourDirection::None; }
     double Resolve(double automatic) const { return IsSet() ? angle : automatic; }
 };
 
@@ -73,13 +102,15 @@ struct Paint;
 using Source = std::shared_ptr<const Paint>;
 struct Paint
 {
-    enum class Kind { Solid, Field, Corners, Slide };
+    enum class Kind { Solid, Field, Corners, Slide, Blend };
     Kind kind = Kind::Solid;
     unsigned segment = 0;
     bool positioned = false;
     Rect rect{};
     Value outside = 0;
     double angle = 0;
+    ContourDirection contour = ContourDirection::None;
+    bool needsContour = false;
     Value solid = 0;
     std::vector<Stop> stops;
     Source from, to;
@@ -214,6 +245,28 @@ struct DecorationPaint
     bool Active() const { return color >= 0 || inverseAlpha >= 0 || paint[0] || paint[1]; }
 };
 
+constexpr double InheritedDecorationEffect = -1e100;
+
+struct DecorationBandStyle
+{
+    // Thickness is the sum of a script distance and a multiple of font metrics.
+    double thickness = 0, fontThickness = 1;
+    double offset = 0, left = 0, right = 0, radius = 0;
+    double border = InheritedDecorationEffect, shadow = InheritedDecorationEffect, blur = InheritedDecorationEffect;
+    int color = -1, alpha = -1, borderColor = -1, borderAlpha = -1;
+    unsigned plane = 0;
+    bool extend = false, separate = false;
+    Source gradient, alphaGradient;
+
+    bool Active() const
+    {
+        return thickness != 0 || fontThickness != 1 || offset != 0 || left != 0 || right != 0 || radius != 0 ||
+            border != InheritedDecorationEffect || shadow != InheritedDecorationEffect || blur != InheritedDecorationEffect ||
+            color >= 0 || alpha >= 0 || borderColor >= 0 || borderAlpha >= 0 ||
+            plane || extend || separate || gradient || alphaGradient;
+    }
+};
+
 constexpr int NativeSlideStart = 8;
 constexpr int BoxSlideStart = NativeSlideStart + 2 * (MaxOutlineLayers - 1);
 constexpr int WaitingSlidePart = BoxSlideStart + 2 * MaxOutlineLayers;
@@ -268,6 +321,9 @@ inline Paint Interpolate(const Paint* from, const Paint& to, Value solid, double
     Paint result;
     result.kind = Paint::Kind::Field;
     result.angle = to.angle;
+    result.contour = to.contour;
+    result.needsContour = to.needsContour;
+    result.solid = to.solid;
     result.positioned = to.positioned;
     result.rect = to.rect;
     result.outside = to.outside;
@@ -356,7 +412,7 @@ class Sampler
                 axis = Projection(bounds, source->angle);
         }
 
-        Value At(double x, double y, double u, double v, bool alpha) const
+        Value At(double x, double y, double u, double v, bool alpha, ContourSample contour) const
         {
             if (paint->kind == Paint::Kind::Solid)
                 return paint->solid;
@@ -376,6 +432,8 @@ class Sampler
                 }
                 return value;
             }
+            if (paint->contour != ContourDirection::None)
+                return contour.valid ? SampleStops(*paint, contour.At(paint->contour), alpha, true) : paint->solid;
             double t;
             {
                 PROFILE_RENDER_STAGE(PaintProjection);
@@ -389,6 +447,9 @@ class Sampler
         Endpoint target;
         Projection axis;
         double width, edge;
+        double progress;
+        ContourDirection contour;
+        bool blend;
     };
     Endpoint start;
     std::vector<Wipe> wipes;
@@ -400,17 +461,19 @@ public:
     {
         PROFILE_RENDER_STAGE(PaintProjection);
         alpha = inverseAlpha;
-        for (; paint->kind == Paint::Kind::Slide; paint = paint->from.get())
+        for (; paint->kind == Paint::Kind::Slide || paint->kind == Paint::Kind::Blend; paint = paint->from.get())
         {
+            const auto contour = paint->slideDirection.contour;
             const Projection axis(Position(*paint, bounds, offsetY),
-                                  paint->slideDirection.Resolve(paint->angle));
+                                  contour == ContourDirection::None ? paint->slideDirection.Resolve(paint->angle) : paint->angle);
             const double scale = sx == sy ? sx : (sx > 0 && sy > 0 ?
                 1 / std::hypot(axis.dx / sx, axis.dy / sy) : 0);
             const double limit = (std::numeric_limits<double>::max)() / 2;
-            const double width = (std::min)(limit, paint->width * scale);
+            const double width = (std::min)(limit, paint->width * (contour == ContourDirection::None ? scale : sy));
             corners |= paint->to->kind == Paint::Kind::Corners;
             wipes.push_back({Endpoint(paint->to.get(), bounds, offsetY), axis, width,
-                paint->progress * axis.span + paint->progress * width});
+                paint->progress * axis.span + paint->progress * width, paint->progress, contour,
+                paint->kind == Paint::Kind::Blend});
         }
         start = Endpoint(paint, bounds, offsetY);
         corners |= paint->kind == Paint::Kind::Corners;
@@ -419,10 +482,10 @@ public:
     bool Active() const { return start.paint != nullptr; }
     bool UsesCorners() const { return corners; }
 
-    Value At(double x, double y, double u, double v) const
+    Value At(double x, double y, double u, double v, ContourSample contour = {}) const
     {
         if (wipes.empty())
-            return start.At(x, y, u, v, alpha);
+            return start.At(x, y, u, v, alpha, contour);
         std::array<double, MaxSlides> weights;
         size_t first = 0;
         {
@@ -430,19 +493,31 @@ public:
             for (; first < wipes.size(); ++first)
             {
                 const auto& wipe = wipes[first];
-                const double distance = wipe.edge - wipe.axis.At(x, y);
-                weights[first] = distance <= 0 ? 0 : distance >= wipe.width ? 1 : distance / wipe.width;
+                if (wipe.blend)
+                    weights[first] = wipe.progress;
+                else if (wipe.contour != ContourDirection::None && contour.valid)
+                {
+                    const double delta = wipe.progress - contour.At(wipe.contour);
+                    const double distance = delta * contour.thickness + wipe.progress * wipe.width;
+                    weights[first] = wipe.width > 0 && contour.thickness > 0 ?
+                        Unit(distance / wipe.width) : double(delta > 0);
+                }
+                else
+                {
+                    const double distance = wipe.edge - wipe.axis.At(x, y);
+                    weights[first] = distance <= 0 ? 0 : distance >= wipe.width ? 1 : distance / wipe.width;
+                }
                 if (weights[first] == 1)
                     break;
             }
         }
         const auto& base = first < wipes.size() ? wipes[first].target : start;
-        Value value = base.At(x, y, u, v, alpha);
+        Value value = base.At(x, y, u, v, alpha, contour);
         while (first > 0)
         {
             --first;
             if (weights[first] > 0)
-                value = Mix(value, wipes[first].target.At(x, y, u, v, alpha), weights[first], alpha, true);
+                value = Mix(value, wipes[first].target.At(x, y, u, v, alpha, contour), weights[first], alpha, true);
         }
         return value;
     }

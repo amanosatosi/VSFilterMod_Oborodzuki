@@ -31,9 +31,7 @@
 #include "Furigana.h"
 #include "NativeScroll.h"
 #include "NativeChat.h"
-#ifdef _VSMOD
 #include "ColumnLayout.h"
-#endif
 #include "..\SubPic\ISubPic.h"
 
 class CMyFont : public CFont
@@ -134,7 +132,9 @@ public:
     void SetDistortionDomain(const CRect& domain) { m_distortionDomain = std::make_unique<CRect>(domain); }
     void AddWarpedBounds(CPoint position, RenderGeometry::Point& min, RenderGeometry::Point& max) const;
     bool m_verticalWord = false;
+    unsigned m_verticalStopGroup = 0;
     bool m_isRubyReading = false;
+    size_t m_boxContourSplit = 0;
     unsigned m_rubyGroup = 0;
     unsigned m_scrollGroup = 0;
     int m_chatReceipt = 0;
@@ -159,6 +159,8 @@ public:
     }
     bool PrepareProjectedPath(const RenderGeometry::Perspective& projection, CPoint relativeOrigin,
         CPoint position, int64_t& areaBudget);
+    KfxPaint::PaintBoundary DecorationBoundary(int x, int top, int bottom, CPoint position, CPoint origin,
+        const RenderGeometry::Perspective* projection, CPoint projectionOrigin);
     void ResetProjectedPath();
     bool m_wrapAfter = false;
     bool HasNativeOutline() const;
@@ -194,6 +196,7 @@ public:
 
 class CPolygon : public CWord
 {
+    bool m_extendedClip;
     bool Get6BitFixedPoint(CStringW& str, LONG& ret);
     bool GetLONG(CStringW& str, LONG& ret);
     bool GetPOINT(CStringW& str, POINT& ret);
@@ -209,7 +212,8 @@ protected:
     virtual bool CreatePath();
 
 public:
-    CPolygon(STSStyle& style, CStringW str, int ktype, int kstart, int kend, double scalex, double scaley, int baseline);
+    CPolygon(STSStyle& style, CStringW str, int ktype, int kstart, int kend, double scalex, double scaley, int baseline,
+        bool extendedClip = false);
     virtual ~CPolygon();
 
     virtual CWord* Copy();
@@ -226,11 +230,11 @@ private:
 public:
 #if defined (_VSMOD) && defined(_LUA)
     CString LuaStyle;
-    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, CString LuaStyle, lua_State * L, std::wofstream * LuaLog, int entry);
+    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, CString LuaStyle, lua_State * L, std::wofstream * LuaLog, int entry, double geometryScale = 1, double dx = 0, double dy = 0);
 
     void ParseLuaTable(STSStyle& style, CPoint & pos, CPoint & org);
 #else
-    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse);
+    CClipper(CStringW str, CSize size, double scalex, double scaley, bool inverse, double geometryScale = 1, double dx = 0, double dy = 0);
 #endif
     virtual ~CClipper();
     void MakeMaskWritable();
@@ -323,6 +327,7 @@ public:
     bool m_curveShapeFailed = false;
     void CurveLines();
     bool m_vertical = false, m_verticalLaidOut = false;
+    unsigned m_verticalStopGroup = 0;
     int m_verticalProfile = 0, m_verticalDirection = 0, m_verticalAnchor = 0;
     double m_verticalSpacing = 0, m_verticalColumnGap = 0;
     bool MakeVerticalLines(int height, CSize& bounds);
@@ -358,7 +363,10 @@ public:
     void PlaceHorizontalRuby();
     std::vector<std::unique_ptr<SemanticColumns::Block>> m_columnBlocks;
     SemanticColumns::Block* m_columns = nullptr;
-    void ArrangeColumns();
+    std::unique_ptr<SemanticColumns::GroupWidths> m_measuredColumns, m_appliedColumns;
+    bool m_measuringColumns = false;
+    void ArrangeColumns(const SemanticColumns::GroupWidths* shared = nullptr);
+    bool SameColumnWidths(const SemanticColumns::GroupWidths* shared) const;
     bool m_hasDistortion = false, m_hasExtendedWarp = false;
     int m_warpedAnchor = 0;
     CPoint m_warpedShift = CPoint(0, 0);
@@ -372,11 +380,30 @@ public:
     void MeasureScrollRows();
     std::vector<NativeScroll::Frame> ScrollFrame(int time, int top) const;
     double m_clipOffsetX = 0, m_clipOffsetY = 0;
-    bool m_hasRectClip = false;
+    double m_clipScale = 100;
+    bool m_hasRectClip = false, m_vectorOffsetBaked = false;
+    struct VectorClip
+    {
+        CStringW drawing;
+        double divisor;
+        bool inverse;
+    };
+    std::unique_ptr<VectorClip> m_vectorClip;
+    bool m_modernDrawing = false, m_hasModernDrawing = false;
+    CWord* m_currentDrawing = nullptr;
     struct LineAlignment { int first, inherited, full; };
     std::map<int, LineAlignment> m_lineAlignment;
     int m_logicalLine = 0, m_textAnchor = -1, m_textWidth = 0;
     unsigned m_positionedAlphaScopes = 0;
+    struct DecorationRun
+    {
+        std::unique_ptr<CLine> line;
+        int left, right, top, bottom;
+        bool front;
+    };
+    std::array<std::vector<DecorationRun>, 2> m_decorationRuns;
+    bool m_hasDecorationBands = false;
+    void CreateDecorationBands(bool scaledBorder);
     void CreateEventBox(int borderStyle, int time, bool scaledBorder);
     void AddBoxRegion(CWord& word, double left, double top, double right, double bottom, bool scaledBorder);
 #endif
@@ -472,6 +499,9 @@ class CRenderedTextSubtitle : public CSimpleTextSubtitle, public ISubPicProvider
     void ParseEffect(CSubtitle* sub, CString str);
     void ParseString(CSubtitle* sub, CStringW str, STSStyle& style);
     void ParsePolygon(CSubtitle* sub, CStringW str, STSStyle& style);
+#ifdef _VSMOD
+    void ParseModernDrawing(CSubtitle& sub, const CStringW& str, STSStyle& style);
+#endif
     bool ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& style, STSStyle& org, bool fAnimate = false,
         const KfxPaint::SlideSettings* inheritedSlides = nullptr, const std::vector<OverrideTag>* compiled = nullptr);
 #ifdef _VSMOD
@@ -487,7 +517,8 @@ class CRenderedTextSubtitle : public CSimpleTextSubtitle, public ISubPicProvider
     double CalcAnimation(double dst, double src, bool fAnimate);
 
     CSubtitle* GetSubtitle(int entry, const std::vector<OverrideTag>* actorPatch,
-                           bool measuringLayout = false);
+                           bool measuringLayout = false, bool measuringColumns = false,
+                           const SemanticColumns::GroupWidths* sharedColumns = nullptr);
 
 protected:
     virtual void OnChanged();

@@ -1,10 +1,15 @@
 #pragma once
 
+#include <array>
 #include <memory>
 #include <vector>
 
 namespace SemanticColumns
 {
+constexpr unsigned GroupCount = 10;
+using GroupWidths = std::array<std::vector<double>, GroupCount>;
+
+#ifdef _VSMOD
 enum Field : unsigned
 {
     Family = 1u << 0, Size = 1u << 1, Weight = 1u << 2, Italic = 1u << 3,
@@ -75,9 +80,9 @@ struct Block
 {
     STSStyle base;
     std::vector<Column> columns;
-    unsigned number, current = 0;
+    unsigned number, group, current = 0;
 
-    Block(STSStyle& style, unsigned id) : base(style), columns(1), number(id) {}
+    Block(STSStyle& style, unsigned id, unsigned group) : base(style), columns(1), number(id), group(group) {}
     Column& Current() { return columns[current]; }
     void EndCell() { Current().closed |= Current().fields || Current().hasAlignment; }
     void NextCell(STSStyle& style, bool newRow)
@@ -99,4 +104,5 @@ struct Block
         return cell.defaults.get();
     }
 };
+#endif
 }

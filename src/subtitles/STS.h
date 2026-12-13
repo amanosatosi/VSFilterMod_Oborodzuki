@@ -205,14 +205,14 @@ class MOD_JITTER
 public:
     CRect offset; // left,top,right,left
     int seed;
-    int period; // ms
-    bool enabled;
+    REFERENCE_TIME period; // 100 ns ticks
+    bool enabled, hasSeed = false;
 
     MOD_JITTER();
 
     bool operator == (MOD_JITTER& mj);
 
-    CPoint getOffset(REFERENCE_TIME rt);
+    CPoint getOffset(REFERENCE_TIME rt) const;
 };
 #endif
 
@@ -255,6 +255,7 @@ public:
     std::shared_ptr<const KfxPaint::OutlineStyle> boxRings;
     std::shared_ptr<const KfxPaint::BoxShape> boxShape;
     std::shared_ptr<const KfxPaint::DecorationPaint> decoration;
+    std::shared_ptr<const std::array<KfxPaint::DecorationBandStyle, 2>> decorationBands;
     double softScale, objectScale; // independent percentages
     // patch m007. symbol rotating
     int mod_fontOrient;

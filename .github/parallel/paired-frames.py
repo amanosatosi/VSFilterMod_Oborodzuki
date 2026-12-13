@@ -36,8 +36,12 @@ def open_renderer(stack, path, source, w, h):
     frame.planes[0], frame.strides[0] = c.addressof(pixels), 4 * w
     frame_ptr = c.pointer(frame)
 
-    def measure(ms):
-        c.memset(pixels, 0, len(pixels))
+    def measure(ms, background=None):
+        if background is None:
+            c.memset(pixels, 0, len(pixels))
+        else:
+            assert len(background) == len(pixels)
+            c.memmove(pixels, background, len(pixels))
         seconds = math.nextafter(ms / 1000, math.inf)
         start = time.perf_counter_ns()
         draw(instance, frame_ptr, seconds)
