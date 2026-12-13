@@ -112,9 +112,37 @@ def columns(render):
     assert rows(independent[0], 0, 170) == rows(independent[2], 0, 170)
 
 
+def vertical_stopper(render):
+    base = r"\an5\pos(320,180)\bord0\shad0\fs48"
+    def frames(tags, text):
+        return render(script(base + tags, text), TIMES)
+
+    def bounds(frame):
+        points = [(i % W, i // W) for i in range(len(frame) // 4)
+                  if any(frame[4*i:4*i+3])]
+        assert points, "VTS fixture rendered no ink"
+        xs, ys = zip(*points)
+        return max(xs) - min(xs), max(ys) - min(ys)
+
+    stopped = frames(r"\vert1\vtype2\vts1", "AB|CD")
+    ordinary = frames(r"\vert1\vtype2", "ABCD")
+    w, h = bounds(stopped[0])
+    ow, oh = bounds(ordinary[0])
+    assert w > ow and h < oh, "VTS did not compact horizontal groups"
+    assert stopped == frames(r"\vert1\vtype2\vts1", r"AB{\vts0\vts1}CD")
+    assert stopped == frames(r"\vert1\vtype2\vts1", "||AB||CD||")
+    assert stopped[0] == stopped[-1] and stopped[2] == stopped[-2]
+    assert frames(r"\vert1", r"A{\vts1}BC{\vts0}D") != frames(r"\vert1", "ABCD")
+    assert frames(r"\vert0\vts1", "A|B") == frames("", "A|B")
+    assert frames(r"\vert1\t(0,1000,\vts1)", "AB") == frames(r"\vert1", "AB")
+    assert bounds(frames(r"\vert1\vts1", r"A\|B")[0])[0] > bounds(frames(r"\vert1\vts1", "A|B")[0])[0]
+    for text in ("Son|Goku", "မြန်မာ|နိုင်ငံ", r"AB|CD\NEF", "<日本|にほん>|TV"):
+        assert all(any(frame) for frame in frames(r"\vert1\vts1", text))
+
+
 def main(path):
     render = CSRI(path).frames
-    for check in (clips, furigana, contours, columns):
+    for check in (clips, furigana, contours, columns, vertical_stopper):
         check(render)
         print(f"CSRI {check.__name__} passed", flush=True)
     base = DRAW + r"\jitter(9,9,5,5,70,21)"

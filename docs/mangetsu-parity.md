@@ -50,6 +50,7 @@ Entries marked **Implemented and verified** describe the scope exercised by the 
 | --- | --- | --- |
 | Modern drawings, Boolean holes, knockout compositing and additive vector clip curves | Implemented with documented limitations | The standalone path tests cover precision, overlapping holes, operation isolation, and curve geometry. Full CSRI and benchmark results are tracked in the [drawing guide](modern-drawings-and-decorations.md). |
 | Advanced horizontal underline and strikeout | Implemented with documented limitations | Native bands use selected shaping metrics and accept the same authoring tags through `OBRS`. See the [decoration guide](modern-drawings-and-decorations.md) for scope and verification. |
+| `\vts1` / `\vts0`, horizontal groups in native vertical text | Implemented; CI pending | Inline switches, pipe boundaries, escaped pipes, wrapping, and normal horizontal compatibility. |
 | Native furigana, normal/reverse/pairs, native vertical profiles | Implemented with documented limitations | Existing shaping and wrapping fixtures plus Round 5 CSRI margin fixture. Rendering parity uses geometry and paint comparisons across font engines. |
 | `\furim` expressions, `\furipos` precedence, explicit zero, animation and `OBRS` defaults | Implemented and verified | CSRI cases cover declaration order, resets, and seeks in horizontal and native vertical layout with Japanese and Myanmar samples. |
 | Furigana base-axis scaling and all four attachment directions | Implemented with documented limitations | Unequal axes, horizontal and vertical readings, reverse syntax, and pairs appear in the fixtures. Direct displacement checks for all four sides across `\scale` values remain open. |
@@ -124,3 +125,19 @@ Three alternating trials against exact pre-optimization Round 5 `5a77e19fba92bd0
 On the two-ring workload, four-worker P95 fell from 127.90 to 112.18 ms and peak working set rose from 87.2 to 116.5 MiB. The profile found 1,920 reused boundary traces out of 7,680 requests, with 3,840 final field builds and zero full-field hits. The ten-ring profile reused 18,947 of 38,400 traces. The paint-only profile hit all 3,840 final fields after warmup. The two transforms still consumed 123.07 aggregate CPU ms per frame in the instrumented four-worker stress test. That workload missed the 54.36 ms target. [Contour profiles](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042640/artifacts/16095290050)
 
 Both Windows builds passed. The optimized renderer matched the exact baseline pixels on the contour fixtures with cold and warm caches, forward and backward seeks, concurrent instances, and 1, 2, 4, 6, and 8 workers. The full KFX check again reported zero RGB mismatches. Four-worker KFX mean was 2.872 ms on the baseline and 2.935 ms on the candidate, with all measured four-worker frames below 16.67 ms. [Windows renderer](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042495) · [Full KFX and parallel checks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042535) · [General renderer benchmarks](https://github.com/amanosatosi/VSFilterMod_Oborodzuki/actions/runs/47889042461)
+
+## Vertical text stopper
+
+Use `\vert1\vts1` to place horizontally shaped runs in vertical flow.
+`|` separates runs and is not painted; `\vts0` restores ordinary
+vertical units. `\N` still starts another column, and `\|` displays a
+literal pipe while VTS is active. The mode is event-local, survives style
+resets, is ignored inside transforms, and has no effect in horizontal layout.
+Ruby field separators retain their meaning; readings stay vertical. Empty
+groups are ignored and wrapping treats a horizontal group as indivisible.
+
+```ass
+{\vert1\vts1}Son|Goku
+{\vert1}最強{\vts1}Goku{\vts0}参上
+{\vert1\vts1}မြန်မာ|နိုင်ငံ
+```

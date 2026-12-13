@@ -1223,6 +1223,7 @@ CWord::CWord(CWord& word)
         m_layoutPlacement = std::make_unique<LayoutPlacement>(*word.m_layoutPlacement);
     m_wrapAfter = word.m_wrapAfter;
     m_verticalWord = word.m_verticalWord;
+    m_verticalStopGroup = word.m_verticalStopGroup;
     m_isRubyReading = word.m_isRubyReading;
     m_boxContourSplit = word.m_boxContourSplit;
     m_rubyGroup = word.m_rubyGroup;
@@ -4570,13 +4571,26 @@ VerticalUnit MeasureVerticalUnit(const std::vector<ShapedWord*>& words, size_t s
 {
     const auto c = FirstScalar(words[start]->Text());
     const int profile = preferred ? preferred : CjkVerticalForm(c) ? 1 : Myanmar(c) ? 3 : 2;
-    const bool sideways = profile == 1 && c >= 0x21 && c != 0xa0 && !CjkVerticalForm(c) && !Myanmar(c);
+    const auto stopped = words[start]->m_verticalStopGroup;
+    const bool sideways = !stopped && profile == 1 && c >= 0x21 && c != 0xa0 && !CjkVerticalForm(c) && !Myanmar(c);
     size_t end = start + 1;
-    while (end < words.size() && words[end] && words[end - 1]->SameClusterFollows()) ++end;
-    if (Myanmar(c))
-        while (end < words.size() && words[end] && words[end]->m_rubyGroup == words[start]->m_rubyGroup &&
-                (words[end - 1]->SameClusterFollows() || MyanmarContinuation(words, end)))
+    if (stopped)
+    {
+        while (end < words.size() && words[end] &&
+                words[end]->m_verticalStopGroup == stopped &&
+                words[end]->m_rubyGroup == words[start]->m_rubyGroup)
             ++end;
+    }
+    else
+    {
+        while (end < words.size() && words[end] && !words[end]->m_verticalStopGroup &&
+                words[end - 1]->SameClusterFollows()) ++end;
+        if (Myanmar(c))
+            while (end < words.size() && words[end] && !words[end]->m_verticalStopGroup &&
+                    words[end]->m_rubyGroup == words[start]->m_rubyGroup &&
+                    (words[end - 1]->SameClusterFollows() || MyanmarContinuation(words, end)))
+                ++end;
+    }
     InkBox ink;
     double emX = 1, emY = 1, pen = 0;
     for (size_t i = start; i < end; ++i)
@@ -4591,12 +4605,17 @@ VerticalUnit MeasureVerticalUnit(const std::vector<ShapedWord*>& words, size_t s
         });
         pen += word.m_width;
     }
-    const double width = (std::max)(ink.right - ink.left, emX * (profile == 1 ? 1. : profile == 2 ? .4 : .65));
-    double height = (std::max)(ink.bottom - ink.top, emY * (profile == 1 ? 1. : profile == 2 ? .36 : .55));
-    if (!ink.valid && profile != 1) height = (std::max)(height, (std::min)(pen, emY * .6));
-    const double gap = (std::max)(-.9 * height, spacing + emY * (profile == 1 ? 0. : profile == 2 ? .14 : .18));
+    if (stopped && pen > 0)
+    {
+        ink.left = (std::min)(ink.left, 0.);
+        ink.right = (std::max)(ink.right, pen);
+    }
+    const double width = (std::max)(ink.right - ink.left, emX * (stopped ? .4 : profile == 1 ? 1. : profile == 2 ? .4 : .65));
+    double height = (std::max)(ink.bottom - ink.top, emY * (stopped || profile == 1 ? 1. : profile == 2 ? .36 : .55));
+    if (!stopped && !ink.valid && profile != 1) height = (std::max)(height, (std::min)(pen, emY * .6));
+    const double gap = (std::max)(-.9 * height, spacing + emY * (stopped || profile == 1 ? 0. : profile == 2 ? .14 : .18));
     return {start, end, (ink.left + ink.right - width) / 2, (ink.top + ink.bottom - height) / 2,
-        width, height, gap, sideways, profile != 2 || words[end - 1]->m_wrapAfter};
+        width, height, gap, sideways, stopped || profile != 2 || words[end - 1]->m_wrapAfter};
 }
 
 struct VerticalGlyph
@@ -6024,7 +6043,8 @@ void CRenderedTextSubtitle::ParseString(CSubtitle* sub, CStringW str, STSStyle& 
         !sub->m_curveShapeFailed)
     {
         if (sub->m_words.IsEmpty()) sub->m_curveScale = style.objectScale / 100;
-        if (ParseShapedString(sub, str, style, sub->m_vertical && sub->m_verticalProfile <= 1))
+        if (ParseShapedString(sub, str, style, sub->m_vertical &&
+                !sub->m_verticalStopGroup && sub->m_verticalProfile <= 1))
             return;
         sub->m_curveShapeFailed = true;
     }
@@ -6143,6 +6163,7 @@ bool CRenderedTextSubtitle::ParseShapedString(CSubtitle* sub, const CStringW& te
                     sub->m_columns ? 0 : m_ktype, sub->m_columns ? 0 : startTime,
                     sub->m_columns ? 0 : endTime, sub->m_scalex, sub->m_scaley);
                 if (split) word->SelectGlyph(glyph);
+                if (sub->m_vertical) word->m_verticalStopGroup = sub->m_verticalStopGroup;
 #if defined(_LUA)
                 word->L = L;
                 word->LuaLog = LuaLog;
@@ -6235,7 +6256,7 @@ bool CRenderedTextSubtitle::ParseFurigana(CSubtitle* sub, Furigana::Fields& fiel
         }
         if (plain.IsEmpty()) continue;
         auto run = m_shaper->Shape(plain, plain.GetLength(), style.fontName, float(style.fontSize / 64),
-            style.fontWeight, style.fItalic, verticalVariants);
+            style.fontWeight, style.fItalic, verticalVariants && (side || !sub->m_verticalStopGroup));
         if (!run) return false;
         STSStyle glyphStyle = style;
         const auto indices = side == 0 ? StartCycles(cycles.get(), *run) : std::vector<KfxPaint::CycleIndices>{};
@@ -6289,6 +6310,7 @@ bool CRenderedTextSubtitle::ParseFurigana(CSubtitle* sub, Furigana::Fields& fiel
             if (!side)
             {
                 word->m_rubyGroup = id;
+                if (sub->m_vertical) word->m_verticalStopGroup = sub->m_verticalStopGroup;
                 word->m_wrapAfter = i + 1 == run->clusters.size();
             }
 #ifdef _LUA
@@ -6656,7 +6678,7 @@ bool NativeLayoutTag(const CStringW& name)
     case L's': return name == L"scroll" || name == L"scrollt" ||
                      name == L"scrollsl" || name == L"scroll0";
     case L'v': return name == L"vert" || name == L"vtype" || name == L"vdir" ||
-                    name == L"vsp" || name == L"vcolsp";
+                    name == L"vsp" || name == L"vcolsp" || name == L"vts";
     case L'w': return name == L"wtan";
     default: return false;
     }
@@ -7589,7 +7611,7 @@ static std::shared_ptr<const OverrideTags> TokenizeOverrideTags(const CStringW& 
             params.push_back(cmd.Mid(5)), cmd = cmd.Left(5);
         else if (!cmd.Find(L"vcolsp"))
             params.push_back(cmd.Mid(6)), cmd = cmd.Left(6);
-        else if (!cmd.Find(L"vsp"))
+        else if (!cmd.Find(L"vsp") || !cmd.Find(L"vts"))
             params.push_back(cmd.Mid(3)), cmd = cmd.Left(3);
         else if (!cmd.Find(L"wtan"))
             params.push_back(cmd.Mid(4)), cmd = cmd.Left(4);
@@ -8445,6 +8467,19 @@ bool CRenderedTextSubtitle::ParseSSATag(CSubtitle* sub, CStringW str, STSStyle& 
             for (size_t i = 0; i < pins.size(); ++i)
                 pins[i] = CalcAnimation(pins[i], from[i], fAnimate);
             sub->m_perspectivePins = std::make_unique<RenderGeometry::Pins>(pins);
+            continue;
+        }
+        if (layout && cmd == L"vts")
+        {
+            if (!fAnimate && params.size() == 1)
+            {
+                const wchar_t* value = p;
+                const int digit = ReadDecimalDigit(value);
+                if (!*value && digit == 0)
+                    sub->m_verticalStopGroup = 0;
+                else if (!*value && digit == 1 && !sub->m_verticalStopGroup)
+                    sub->m_verticalStopGroup = unsigned(sub->m_words.GetCount()) + 1;
+            }
             continue;
         }
         if (layout && (cmd == L"vert" || cmd == L"vtype" || cmd == L"vdir" || cmd == L"vsp" || cmd == L"vcolsp"))
@@ -11255,6 +11290,45 @@ CSubtitle* CRenderedTextSubtitle::GetSubtitle(int entry, const OverrideTags* act
         {
             auto text = str.Left(i);
 #ifdef _VSMOD
+            if (sub->m_vertical && sub->m_verticalStopGroup)
+            {
+                // Split only raw, unescaped pipes, before the ordinary ruby
+                // unescape pass. Furigana candidates and drawings were handled above.
+                CStringW part;
+                for (int j = 0; j < text.GetLength(); ++j)
+                {
+                    if (text[j] == L'\\' && j + 1 < text.GetLength())
+                    {
+                        const auto next = text[j + 1];
+                        if (next == L'|')
+                        {
+                            part.AppendChar(L'|');
+                            ++j;
+                            if (escapedAngles && sub->m_rubyOptions.enabled &&
+                                    j + 1 < text.GetLength() && text[j + 1] == L'\\') ++j;
+                            continue;
+                        }
+                        if (escapedAngles && sub->m_rubyOptions.enabled &&
+                                (next == L'\\' || next == L'<' || next == L'>'))
+                        {
+                            part.AppendChar(next);
+                            ++j;
+                            continue;
+                        }
+                    }
+                    if (text[j] == L'|')
+                    {
+                        if (!part.IsEmpty()) ParseString(sub, part, tmp);
+                        part.Empty();
+                        sub->m_verticalStopGroup = unsigned(sub->m_words.GetCount()) + 1;
+                    }
+                    else
+                        part.AppendChar(text[j]);
+                }
+                if (!part.IsEmpty()) ParseString(sub, part, tmp);
+                str = str.Mid(i);
+                continue;
+            }
             if (sub->m_columns) text.Replace(L"\\|", L"|");
             else if (escapedAngles && sub->m_rubyOptions.enabled && text.Find(L'\\') >= 0)
                 Furigana::Unescape(text);

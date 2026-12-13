@@ -132,6 +132,7 @@ public:
     void SetDistortionDomain(const CRect& domain) { m_distortionDomain = std::make_unique<CRect>(domain); }
     void AddWarpedBounds(CPoint position, RenderGeometry::Point& min, RenderGeometry::Point& max) const;
     bool m_verticalWord = false;
+    unsigned m_verticalStopGroup = 0;
     bool m_isRubyReading = false;
     size_t m_boxContourSplit = 0;
     unsigned m_rubyGroup = 0;
@@ -326,6 +327,7 @@ public:
     bool m_curveShapeFailed = false;
     void CurveLines();
     bool m_vertical = false, m_verticalLaidOut = false;
+    unsigned m_verticalStopGroup = 0;
     int m_verticalProfile = 0, m_verticalDirection = 0, m_verticalAnchor = 0;
     double m_verticalSpacing = 0, m_verticalColumnGap = 0;
     bool MakeVerticalLines(int height, CSize& bounds);
